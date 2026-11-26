@@ -30,7 +30,7 @@
 _BASE_: san_pixeldit_concept_maskhead.yaml
 MODEL:
   PIXELDIT:
-    FEATURE_LAYERS: [1, 2, 3]      # side adapter taps; must stay <= 5
+    FEATURE_LAYERS: [2, 4, 6]      # side adapter taps; must stay <= 5
   CONCEPT:
     LAYERS: [1, 2, 3, 4, 5]        # concept-attention scores from all 5 blocks
     GT_MASKS: True
@@ -39,6 +39,6 @@ MODEL:
       TRAIN_MODE: "gt_masks"       # classifier only; side adapter frozen, not run
     MASK_HEAD:
       ENABLED: True
-      LAYERS: [5]
+      LAYERS: [6]
     IMAGE_LORA:
       ENABLED: False               # keep the image stream frozen
