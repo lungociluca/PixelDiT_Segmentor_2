@@ -1,0 +1,36 @@
+# Concept classification aligned with ConceptAttention (Helbling et al.,
+# arXiv:2502.04320), on PixelDiT blocks 1-5, trained on ground-truth segments.
+#
+# As in the paper:
+#   - concept tokens attend to the image tokens AND to each other (SELF_ATTN);
+#   - background concepts next to the class concepts (BACKGROUND_CONCEPTS);
+#   - scoring: dot product of image / concept attention outputs, softmax over
+#     the concepts per patch and layer, mean over the layers (SCORING "paper").
+# Kept from our setup: blocks 1-5, TIMESTEP 0.4, class-name templates, synonyms.
+# A mask is classified by averaging the per-patch probabilities over it, among
+# the dataset's classes only (background columns dropped, then renormalised).
+#
+# The concept LoRA starts at zero, so the evaluation of an untrained model
+# (--eval-only, no MODEL.WEIGHTS) is the training-free ConceptAttention method.
+# Training: cross-entropy on the log of the pooled probabilities (no learned
+# head). The mask head is off, so the numbers are the concept classifier's alone.
+_BASE_: san_pixeldit_5blocks_cls.yaml
+MODEL:
+  CONCEPT:
+    LAYERS: [1, 2, 3, 4, 5]
+    TIMESTEP: 0.4
+    GT_MASKS: True
+    SELF_ATTN: True
+    SCORING: "paper"
+    TEMPERATURE: 1.0               # paper: raw dot products
+    # Left out per dataset when already a class or a synonym of one: on ADE20K
+    # and COCO-Stuff (which have sky, grass, wall, ...) mostly "background"
+    # remains; on VOC (20 object classes) they all stay.
+    BACKGROUND_CONCEPTS: ["background", "sky", "grass", "ground", "tree", "wall", "floor", "road", "building", "water"]
+    LORA:
+      ENABLED: True
+      TRAIN_MODE: "gt_masks"
+    MASK_HEAD:
+      ENABLED: False
+    IMAGE_LORA:
+      ENABLED: False

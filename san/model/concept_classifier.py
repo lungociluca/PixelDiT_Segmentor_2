@@ -360,21 +360,30 @@ class MaskEmbedHead(nn.Module):
         assert len(layers) == len(self.layer_norms), (layers, len(self.layer_norms))
         weights = weights.float()
         area = weights.sum(-1, keepdim=True).clamp(min=1e-6)
+        # Pool first (cheap: Q x C instead of P x C), then normalise.
+        return self.token_embeddings({k: (weights @ features[k].float()) / area for k in layers})
+
+    def token_embeddings(self, tokens: Dict[int, torch.Tensor]) -> torch.Tensor:
+        """tokens: {layer: (Q, C)} one feature vector per mask and layer (pooled
+        image tokens, or SAN-style region-token states) -> (Q, embed_dim)
+        unit-norm mask embeddings."""
+        layers = sorted(tokens)
+        assert len(layers) == len(self.layer_norms), (layers, len(self.layer_norms))
         w = self.layer_logits.softmax(0)
         pooled = 0
         for j, k in enumerate(layers):
-            # Pool first (cheap: Q x C instead of P x C), then normalise.
-            f = (weights @ features[k].float()) / area
-            pooled = pooled + w[j] * self.layer_norms[j](f)
+            pooled = pooled + w[j] * self.layer_norms[j](tokens[k].float())
         return F.normalize(self.img_mlp(pooled), dim=-1)
 
     def text_embeddings(self, concepts: torch.Tensor) -> torch.Tensor:
         """(N, text_dim) concept vectors -> (N, embed_dim) unit-norm embeddings."""
         return F.normalize(self.text_proj(concepts.float()), dim=-1)
 
-    def logits(self, features, weights, concepts, variant_class, num_classes, reduce="max"):
-        """-> (Q, K) class logits of the masks (synonyms combined per class)."""
-        img = self.mask_embeddings(features, weights)
+    def logits(self, features, weights, concepts, variant_class, num_classes, reduce="max", tokens=None):
+        """-> (Q, K) class logits of the masks (synonyms combined per class).
+        tokens: {layer: (Q, C)} region-token states to embed instead of pooling
+        `features` with `weights` (both ignored then)."""
+        img = self.token_embeddings(tokens) if tokens is not None else self.mask_embeddings(features, weights)
         txt = self.text_embeddings(concepts)
         s = img @ txt.t()  # (Q, N)
         s = reduce_synonyms(s, variant_class, num_classes, reduce)

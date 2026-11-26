@@ -143,6 +143,18 @@ def precompute_freqs_cis_2d(dim: int, height: int, width: int, theta: float = 10
     freqs_cis = freqs_cis.reshape(height * width, -1)
     return freqs_cis
 
+def freqs_cis_2d_at(dim: int, x_pos: torch.Tensor, y_pos: torch.Tensor, theta: float = 10000.0):
+    """precompute_freqs_cis_2d for arbitrary (continuous) positions: x_pos, y_pos
+    (N,) in the same coordinates as that grid (linspace(0, scale, W/H)). Returns
+    (N, dim // 2) complex, the layout of precompute_freqs_cis_2d's rows."""
+    freqs = 1.0 / (theta ** (torch.arange(0, dim, 4, device=x_pos.device)[: (dim // 4)].float() / dim))
+    x_freqs = torch.outer(x_pos.float(), freqs)
+    y_freqs = torch.outer(y_pos.float(), freqs)
+    x_cis = torch.polar(torch.ones_like(x_freqs), x_freqs)
+    y_cis = torch.polar(torch.ones_like(y_freqs), y_freqs)
+    return torch.cat([x_cis.unsqueeze(dim=-1), y_cis.unsqueeze(dim=-1)], dim=-1).reshape(x_pos.shape[0], -1)
+
+
 def precompute_freqs_cis_ex2d(dim: int, height: int, width:int, theta: float = 10000.0, scale=1.0):
     if isinstance(scale, float):
         scale = (scale, scale)

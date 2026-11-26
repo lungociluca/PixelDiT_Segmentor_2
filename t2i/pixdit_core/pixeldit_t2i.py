@@ -12,6 +12,7 @@ from .modules import (
     TimestepConditioner,
     apply_adaln,
     apply_rotary_emb,
+    freqs_cis_2d_at,
     precompute_freqs_cis_2d,
 )
 
@@ -149,6 +150,67 @@ class MMDiTJointAttention(nn.Module):
         out_c = self.proj_drop_y(proj_c)
         return out_x, out_y, out_c
 
+    def region_attention(self, r, x, y, pos_img, pos_txt=None, attn_mask=None, bias=None, pos_region=None):
+        """SAN-style region tokens: attention output of the region tokens r
+        (B, Q, C), already normalised/modulated like image tokens, through the
+        image-stream weights (qkv_x, q/k_norm_x, proj_x). Every region token
+        attends to the prompt tokens (with the image queries' prompt mask), to the
+        image tokens (+ `bias` on those logits) and to itself, not to the other
+        region tokens. x / y: this block's normalised image / prompt tokens; their
+        keys and values are computed without gradients.
+
+        pos_region: (Q, head_dim // 2) RoPE of the region tokens (e.g. at their mask
+                    centroids, see PixDiT_T2I.region_rope), applied to their queries
+                    and keys like the image tokens' RoPE; None = no rotation, which
+                    behaves like a token at image position (0, 0).
+
+        attn_mask: the joint bool mask of the image stream ((B, 1, 1, Ny + Nx),
+                   True = attend) or None.
+        bias:      (B or 1, H or 1, Q, Nx) additive attention bias on the image keys.
+        """
+        B, Nx, C = x.shape
+        Ny, Nr, H = y.shape[1], r.shape[1], self.num_heads
+        hd = C // H
+        with torch.no_grad():
+            kv_x = self.qkv_x(x).reshape(B, Nx, 3, H, hd)
+            kx, vx = self.k_norm_x(kv_x[:, :, 1]), kv_x[:, :, 2]
+            kv_y = self.qkv_y(y).reshape(B, Ny, 3, H, hd)
+            ky, vy = self.k_norm_y(kv_y[:, :, 1]), kv_y[:, :, 2]
+            _, kx = apply_rotary_emb(kx, kx, freqs_cis=pos_img)
+            if pos_txt is not None:
+                _, ky = apply_rotary_emb(ky, ky, freqs_cis=pos_txt)
+            kx, vx, ky, vy = (t.transpose(1, 2) for t in (kx, vx, ky, vy))  # (B, H, N, hd)
+
+        qkv_r = self.qkv_x(r).reshape(B, Nr, 3, H, hd).permute(2, 0, 1, 3, 4)
+        qr, kr, vr = self.q_norm_x(qkv_r[0]), self.k_norm_x(qkv_r[1]), qkv_r[2]
+        if pos_region is not None:
+            qr, kr = apply_rotary_emb(qr, kr, freqs_cis=pos_region)
+        qr, kr, vr = (t.transpose(1, 2) for t in (qr, kr, vr))              # (B, H, Q, hd)
+
+        # Additive mask over [prompt keys, image keys, region keys].
+        neg = float("-inf")
+        Hb = bias.shape[1] if bias is not None else 1
+        if attn_mask is not None:
+            allowed = attn_mask.reshape(attn_mask.shape[0], -1)[:, :Ny]     # (B, Ny) bool
+            m_txt = torch.zeros(allowed.shape, device=x.device, dtype=torch.float32).masked_fill(~allowed, neg)
+            m_txt = m_txt[:, None, None, :].expand(B, Hb, Nr, Ny)
+        else:
+            m_txt = torch.zeros(B, Hb, Nr, Ny, device=x.device, dtype=torch.float32)
+        if bias is not None:
+            m_img = bias.float().expand(B, Hb, Nr, Nx)
+        else:
+            m_img = torch.zeros(B, Hb, Nr, Nx, device=x.device, dtype=torch.float32)
+        eye = torch.eye(Nr, device=x.device, dtype=torch.bool)
+        m_self = torch.zeros(Nr, Nr, device=x.device, dtype=torch.float32).masked_fill(~eye, neg)
+        m_self = m_self[None, None].expand(B, Hb, Nr, Nr)
+        mask = torch.cat([m_txt, m_img, m_self], dim=-1).to(qr.dtype)
+
+        k = torch.cat([ky, kx, kr], dim=2)
+        v = torch.cat([vy, vx, vr], dim=2)
+        out = F.scaled_dot_product_attention(qr, k.to(qr.dtype), v.to(qr.dtype), attn_mask=mask)
+        out = out.transpose(1, 2).reshape(B, Nr, C)
+        return self.proj_drop_x(self.proj_x(out))
+
 class MMDiTBlockT2I(nn.Module):
     def __init__(self, hidden_size, groups, mlp_ratio=4.0, adaLN_modulation_img=None, adaLN_modulation_txt=None, block_id=-1):
         super().__init__()
@@ -206,6 +268,26 @@ class MMDiTBlockT2I(nn.Module):
         concept = concept + gate_msa_y * attn_c
         concept = concept + gate_mlp_y * self.mlp_y(apply_adaln(self.norm_y2(concept), shift_mlp_y, scale_mlp_y))
         return x, y, concept, attn_x, attn_c
+
+    def region_forward(self, r, x, y, c, pos_img, pos_txt=None, attn_mask=None, bias=None, pos_region=None):
+        """One block for SAN-style region tokens r (B, Q, C): the image-stream
+        update (adaLN, attention, gated residual, MLP) with this block's frozen
+        weights, where the attention is MMDiTJointAttention.region_attention.
+        x / y: this block's *input* image / prompt tokens. The image and prompt
+        streams are not changed (they never attend to the region tokens), so
+        they can come from a cache of the main pass. Returns the new r."""
+        shift_msa_x, scale_msa_x, gate_msa_x, shift_mlp_x, scale_mlp_x, gate_mlp_x = self.adaLN_modulation_img(c).chunk(6, dim=-1)
+        with torch.no_grad():
+            shift_msa_y, scale_msa_y = self.adaLN_modulation_txt(c).chunk(6, dim=-1)[:2]
+            x_norm = apply_adaln(self.norm_x1(x), shift_msa_x, scale_msa_x)
+            y_norm = apply_adaln(self.norm_y1(y), shift_msa_y, scale_msa_y)
+        r_norm = apply_adaln(self.norm_x1(r), shift_msa_x, scale_msa_x)
+        attn_r = self.attn.region_attention(
+            r_norm, x_norm, y_norm, pos_img, pos_txt, attn_mask, bias, pos_region=pos_region
+        )
+        r = r + gate_msa_x * attn_r
+        r = r + gate_mlp_x * self.mlp_x(apply_adaln(self.norm_x2(r), shift_mlp_x, scale_mlp_x))
+        return r
 
 class PixDiT_T2I(nn.Module):
     def __init__(
@@ -387,6 +469,8 @@ class PixDiT_T2I(nn.Module):
 
         condition = torch.nn.functional.silu(t_emb)
         num_blocks = min(self.patch_depth, local_config.layer_count, len(self.patch_blocks))
+        num_blocks_all = num_blocks
+        input_layers = []
         tap_layers = None
         concept_layers = None
         c_emb = pos_c = None
@@ -448,6 +532,20 @@ class PixDiT_T2I(nn.Module):
                     num_blocks = max(num_blocks, concept_layers[-1])
                 features = {}
             patch_features = []
+            # Region tokens (SAN-style): segment_data["block_input_layers"] lists
+            # 1-based blocks whose *inputs* (image tokens s, prompt tokens y) are
+            # returned in segment_data["block_inputs"][j] = (s, y), with the shared
+            # block arguments in segment_data["block_ctx"]; see region_forward.
+            input_layers = sorted(set(int(k) for k in segment_data.get("block_input_layers") or []))
+            if input_layers and not 1 <= input_layers[0] <= input_layers[-1] <= num_blocks_all:
+                raise ValueError(
+                    f"block_input_layers {input_layers} must lie in 1..{num_blocks_all} "
+                    f"(local_config.layer_count={local_config.layer_count}, patch_depth={self.patch_depth})"
+                )
+            if input_layers:
+                # Block j's input is the output of block j - 1.
+                num_blocks = max(num_blocks, input_layers[-1] - 1)
+                block_inputs = {}
 
         if s is None:
             s0 = self.s_embedder(x_patches)
@@ -468,7 +566,13 @@ class PixDiT_T2I(nn.Module):
             if tap_layers is not None and 0 in tap_layers:
                 features[0] = s0
 
+            if input_layers:
+                segment_data["block_ctx"] = {
+                    "c": condition, "pos": pos, "pos_txt": pos_txt, "attn_mask": attn_mask_joint,
+                }
             for i in range(num_blocks):
+                if (i + 1) in input_layers:
+                    block_inputs[i + 1] = (s, y_emb)
                 if c_emb is not None and i < concept_layers[-1]:
                     s, y_emb, c_emb, attn_x, attn_c = run_block(
                         i, s, y_emb, condition, pos, pos_txt, attn_mask_joint,
@@ -495,10 +599,40 @@ class PixDiT_T2I(nn.Module):
                 elif segment_data is not None:
                     patch_features.append(s)
 
+            # The input of the block right after the last one run (block_input_layers
+            # deeper than every tap) is the current s.
+            if (num_blocks + 1) in input_layers:
+                block_inputs[num_blocks + 1] = (s, y_emb)
+
             if tap_layers is not None:
                 segment_data["features"] = features
             elif segment_data is not None:
                 segment_data["patch_features"] = torch.stack(patch_features, dim=1)
             if concept_layers is not None:
                 segment_data["concept_scores"] = concept_scores
+            if input_layers:
+                segment_data["block_inputs"] = block_inputs
         return x
+
+    def region_forward(self, block, r, block_input, ctx, bias=None, pos_region=None):
+        """Region tokens r (B, Q, C) through 1-based patch block `block`, given
+        that block's cached input (s, y) and the block_ctx of the same pass."""
+        x, y = block_input
+        return self.patch_blocks[block - 1].region_forward(
+            r, x, y, ctx["c"], ctx["pos"], ctx["pos_txt"], ctx["attn_mask"], bias, pos_region=pos_region
+        )
+
+    def region_rope(self, weights, hw):
+        """RoPE (Q, head_dim // 2) of region tokens at the centroids of their mask
+        weights (Q, Hs*Ws) on the patch grid, in the coordinates of fetch_pos (a
+        one-hot mask on patch j gives exactly fetch_pos row j)."""
+        Hs, Ws = hw
+        dev = weights.device
+        y_pos, x_pos = torch.meshgrid(
+            torch.linspace(0, 16.0, Hs, device=dev), torch.linspace(0, 16.0, Ws, device=dev), indexing="ij"
+        )
+        w = weights.float()
+        area = w.sum(-1).clamp(min=1e-6)
+        cx = (w @ x_pos.reshape(-1)) / area
+        cy = (w @ y_pos.reshape(-1)) / area
+        return freqs_cis_2d_at(self.hidden_size // self.num_groups, cx, cy)

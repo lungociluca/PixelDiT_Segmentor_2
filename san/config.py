@@ -207,6 +207,28 @@ def add_san_config(cfg):
     # the clean image and the mask head a second pass at CONCEPT.TIMESTEP. The side
     # ViT's own image input stays clean either way.
     cfg.MODEL.CONCEPT.SHARED_PASS = False
+    # SAN-style region tokens for the mask head (needs MASK_HEAD.ONLY, no IMAGE_LORA).
+    # One token per mask, initialised as the mask-weighted mean of the image tokens
+    # entering START_BLOCK, runs through PixelDiT blocks START_BLOCK ..
+    # max(MASK_HEAD.LAYERS) with the frozen image-stream weights. It attends to the
+    # prompt, to the image tokens (+ an attention bias from its mask) and to itself;
+    # the image stream never attends to it, so the main pass is reused unchanged
+    # (its block inputs are cached). The mask head embeds the token states after
+    # MASK_HEAD.LAYERS instead of pooling image tokens. No new parameters.
+    # Gradients reach the masks through the init and the bias unless
+    # LORA.DETACH_MASKS (joint mode).
+    cfg.MODEL.CONCEPT.REGION_TOKENS = CN()
+    cfg.MODEL.CONCEPT.REGION_TOKENS.ENABLED = False
+    cfg.MODEL.CONCEPT.REGION_TOKENS.START_BLOCK = 4
+    # "mask": bias = clamp(log(mask weight on the patch grid), min=-BIAS_CLAMP), the
+    # same for every head (log sigmoid of the mask logits for predicted masks, log
+    # of the patch coverage for GT masks).
+    cfg.MODEL.CONCEPT.REGION_TOKENS.BIAS = "mask"
+    cfg.MODEL.CONCEPT.REGION_TOKENS.BIAS_CLAMP = 10.0
+    # RoPE of the region tokens (queries and own keys): "centroid" = the 2D RoPE of
+    # an image token at the centroid of the mask; "none" = no rotation (behaves
+    # like a token at image position (0, 0)).
+    cfg.MODEL.CONCEPT.REGION_TOKENS.ROPE = "centroid"
     # Low-rank adapters on the image stream (qkv_x / proj_x of every block the
     # concept pass runs), in the concept-scoring pass only: the side adapter's
     # clean-image pass keeps the frozen features. Gradients then flow through

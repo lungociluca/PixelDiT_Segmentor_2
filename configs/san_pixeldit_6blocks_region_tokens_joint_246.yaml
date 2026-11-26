@@ -1,0 +1,41 @@
+# SAN-style mask classification on a 6-block PixelDiT, joint training.
+#
+# One frozen PixelDiT pass (shared, image noised to CONCEPT.TIMESTEP) over blocks 1-6:
+#   masks:   the side adapter reads blocks 2, 4, 6 and predicts the masks.
+#   classes: one region token per mask, initialised as the mask-weighted mean of the
+#            image tokens entering block START_BLOCK and rotated (RoPE) to the mask
+#            centroid, runs through blocks
+#            START_BLOCK..6 with the frozen image-stream weights. It attends to the
+#            prompt, to itself, and to the image tokens with the attention bias
+#            clamp(log sigmoid(mask), -BIAS_CLAMP). The image stream never attends to
+#            it, so the pass is reused (block inputs cached). The mask head embeds
+#            the token after block 6 and compares it with the projected class names.
+# Blocks built = max(FEATURE_LAYERS, MASK_HEAD.LAYERS) = 6. No new parameters
+# compared to the mask head alone.
+#
+# train:
+#   python train_net.py --config-file configs/san_pixeldit_6blocks_region_tokens_joint_246.yaml --num-gpus 1 OUTPUT_DIR output_6blocks_region_joint_246
+# baseline (mask head pooling block 6, no region tokens), same everything else:
+#   ... MODEL.CONCEPT.REGION_TOKENS.ENABLED False OUTPUT_DIR output_6blocks_pool_joint_246
+# ablations:
+#   MODEL.CONCEPT.REGION_TOKENS.START_BLOCK 6     (one biased block) / 5
+#   MODEL.CONCEPT.LORA.DETACH_MASKS False         (classification loss shapes the masks, as in SAN)
+#   MODEL.CONCEPT.REGION_TOKENS.BIAS_CLAMP 20.0   (closer to a hard mask)
+#   MODEL.CONCEPT.REGION_TOKENS.ROPE none         (region tokens without RoPE, as before)
+# eval: add --eval-only MODEL.WEIGHTS <run>/model_final.pth
+#       (+ MODEL.CONCEPT.GT_MASKS True for the classifier on GT masks)
+_BASE_: san_pixeldit_5blocks_maskhead_only_joint_135.yaml
+MODEL:
+  PIXELDIT:
+    FEATURE_LAYERS: [2, 4, 6]
+  SIDE_ADAPTER:
+    FUSION_MAP: ["2->0", "4->1", "6->2"]
+  CONCEPT:
+    MASK_HEAD:
+      LAYERS: [6]
+    REGION_TOKENS:
+      ENABLED: True
+      START_BLOCK: 6
+      BIAS: "mask"
+      BIAS_CLAMP: 20.0
+      ROPE: "centroid"       # "none": the previous behaviour (no rotation)

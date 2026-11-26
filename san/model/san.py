@@ -219,6 +219,11 @@ class SAN(nn.Module):
         mask_head_ensemble_alpha: float = 0.5,
         mask_head_only: bool = False,
         shared_pass: bool = False,
+        region_tokens: bool = False,
+        region_start_block: int = 4,
+        region_bias: str = "mask",
+        region_bias_clamp: float = 10.0,
+        region_rope: str = "centroid",
         image_lora: bool = False,
         image_lora_rank: int = 16,
         image_lora_alpha: float = 16.0,
@@ -262,6 +267,26 @@ class SAN(nn.Module):
                 "MODEL.CONCEPT.SHARED_PASS: IMAGE_LORA would change the side adapter's features too; disable it."
             )
         self.shared_pass = shared_pass
+        # REGION_TOKENS: SAN-style mask tokens through the last PixelDiT blocks.
+        if region_tokens:
+            if not mask_head_only:
+                raise ValueError("MODEL.CONCEPT.REGION_TOKENS needs MODEL.CONCEPT.MASK_HEAD.ONLY.")
+            if image_lora:
+                raise ValueError(
+                    "MODEL.CONCEPT.REGION_TOKENS runs the frozen blocks without IMAGE_LORA; disable it."
+                )
+            if region_bias != "mask":
+                raise ValueError(f"MODEL.CONCEPT.REGION_TOKENS.BIAS must be 'mask', got {region_bias!r}")
+            if region_rope not in ("centroid", "none"):
+                raise ValueError(
+                    f"MODEL.CONCEPT.REGION_TOKENS.ROPE must be 'centroid' or 'none', got {region_rope!r}"
+                )
+            if region_bias_clamp <= 0:
+                raise ValueError(f"MODEL.CONCEPT.REGION_TOKENS.BIAS_CLAMP must be > 0, got {region_bias_clamp}")
+        self.region_tokens = region_tokens
+        self.region_start_block = int(region_start_block)
+        self.region_bias_clamp = float(region_bias_clamp)
+        self.region_rope = region_rope
         self.concept_layers = sorted(set(int(k) for k in (concept_layers or [])))
         self.concept_weight_by_objectness = concept_weight_by_objectness
         self.concept_pixel_baseline = concept_pixel_baseline
@@ -317,6 +342,15 @@ class SAN(nn.Module):
             raise ValueError(f"MODEL.CONCEPT.MASK_HEAD.ENSEMBLE_ALPHA must be in [0, 1], got {mask_head_ensemble_alpha}")
         self.mask_head_loss_weight = mask_head_loss_weight
         self.mask_head_alpha = mask_head_ensemble_alpha
+        if region_tokens and not 1 <= self.region_start_block <= (self.mask_head_layers or [0])[0]:
+            raise ValueError(
+                f"MODEL.CONCEPT.REGION_TOKENS.START_BLOCK ({self.region_start_block}) must be in "
+                f"1..min(MASK_HEAD.LAYERS) = 1..{(self.mask_head_layers or [0])[0]}."
+            )
+        # Blocks the region tokens run through (1-based).
+        self.region_blocks = (
+            list(range(self.region_start_block, self.mask_head_layers[-1] + 1)) if region_tokens else []
+        )
         self.mask_head = None
         self.image_adapter = None
         self.image_lora_grad_checkpoint = image_lora_grad_checkpoint
@@ -588,6 +622,11 @@ class SAN(nn.Module):
             "mask_head_ensemble_alpha": cfg.MODEL.CONCEPT.MASK_HEAD.ENSEMBLE_ALPHA,
             "mask_head_only": cfg.MODEL.CONCEPT.MASK_HEAD.ONLY,
             "shared_pass": cfg.MODEL.CONCEPT.SHARED_PASS,
+            "region_tokens": cfg.MODEL.CONCEPT.REGION_TOKENS.ENABLED,
+            "region_start_block": cfg.MODEL.CONCEPT.REGION_TOKENS.START_BLOCK,
+            "region_bias": cfg.MODEL.CONCEPT.REGION_TOKENS.BIAS,
+            "region_bias_clamp": cfg.MODEL.CONCEPT.REGION_TOKENS.BIAS_CLAMP,
+            "region_rope": cfg.MODEL.CONCEPT.REGION_TOKENS.ROPE,
             "image_lora": cfg.MODEL.CONCEPT.IMAGE_LORA.ENABLED,
             "image_lora_rank": cfg.MODEL.CONCEPT.IMAGE_LORA.RANK,
             "image_lora_alpha": cfg.MODEL.CONCEPT.IMAGE_LORA.ALPHA,
@@ -679,6 +718,14 @@ class SAN(nn.Module):
             "concept_cosine": self.concept_cosine,
         }
 
+    def _mask_head_taps(self, extra_layers=()):
+        """segment_data requesting what the mask head reads from a backbone pass:
+        the image tokens after MASK_HEAD.LAYERS, or with REGION_TOKENS the inputs
+        of the region-token blocks (+ extra_layers as image-token taps)."""
+        if self.region_tokens:
+            return {"feature_layers": sorted(set(extra_layers)), "block_input_layers": list(self.region_blocks)}
+        return {"feature_layers": sorted(set(extra_layers) | set(self.mask_head_layers))}
+
     def _noised(self, image_tensor, train):
         """The image noised to MODEL.CONCEPT.TIMESTEP: (1 - t) * image + t * noise.
         Fresh noise in training, the fixed NOISE_SEED noise otherwise (reproducible
@@ -704,7 +751,7 @@ class SAN(nn.Module):
         keep:  indices of the classes to use (default: the whole vocabulary)."""
         t = self.concept_timestep
         x = self._noised(image_tensor, train)
-        segment_data = {"feature_layers": list(self.mask_head_layers)}
+        segment_data = self._mask_head_taps()
         if self.mask_head_only:
             if dataset_name not in self.concept_embs:
                 raise KeyError(f"No concept embeddings for '{dataset_name}'.")
@@ -727,6 +774,9 @@ class SAN(nn.Module):
             # {layer: (B, h*w, hidden)} image tokens for the mask head ({} without it).
             "features": segment_data.get("features", {}),
             "keep": keep,
+            # REGION_TOKENS: {block: (s, y)} cached block inputs and the block context.
+            "block_inputs": segment_data.get("block_inputs"),
+            "block_ctx": segment_data.get("block_ctx"),
         }
 
     def _head_logits(self, concept_out, i, weights, dataset_name):
@@ -739,11 +789,56 @@ class SAN(nn.Module):
         concepts = self.concept_embs[dataset_name]
         if sel is not None:
             concepts = concepts[sel]
+        tokens = self._region_token_states(concept_out, i, weights) if self.region_tokens else None
         feats = {k: v[i] for k, v in concept_out["features"].items()}
         with torch.autocast(weights.device.type, enabled=False):
             return self.mask_head.logits(
-                feats, weights, concepts, variant_class, num_classes, self.concept_synonym_reduce
+                feats, weights, concepts, variant_class, num_classes, self.concept_synonym_reduce,
+                tokens=tokens,
             )
+
+    def _region_token_states(self, concept_out, i, weights):
+        """REGION_TOKENS: one token per mask of image i, run through the PixelDiT
+        blocks self.region_blocks with the frozen image-stream weights and an
+        attention bias from its mask. weights: (S, h*w) mask weights in [0, 1] on
+        the patch grid (sigmoid of the predicted masks, or GT patch coverage).
+        Returns {block: (S, C)} token states after the MASK_HEAD.LAYERS blocks."""
+        inputs, ctx = concept_out["block_inputs"], concept_out["block_ctx"]
+        if inputs is None or ctx is None:
+            raise RuntimeError("REGION_TOKENS: the backbone pass did not cache the block inputs.")
+        def per_image(t):
+            # Condition / prompt mask may be broadcast (batch 1) or per image.
+            return t if t is None or t.shape[0] == 1 else t[i:i + 1]
+
+        ctx = {
+            "c": per_image(ctx["c"]),
+            "pos": ctx["pos"],
+            "pos_txt": ctx["pos_txt"],
+            "attn_mask": per_image(ctx["attn_mask"]),
+        }
+        w = weights.float()
+        # Init: mask-weighted mean of the image tokens entering the first block.
+        x0 = inputs[self.region_blocks[0]][0][i].float()                       # (h*w, C)
+        r = ((w @ x0) / w.sum(-1, keepdim=True).clamp(min=1e-6))[None]          # (1, S, C)
+        # Bias on the image keys, shared by all heads: (1, 1, S, h*w).
+        bias = torch.log(w.clamp(min=1e-12)).clamp(min=-self.region_bias_clamp)[None, None]
+        # RoPE at the mask centroids (no gradient into the masks through positions).
+        pos_region = None
+        if self.region_rope == "centroid":
+            pos_region = self.model.core.region_rope(w.detach(), concept_out["hw"])
+        half = self.backbone_dtype != torch.float32
+        out = {}
+        with torch.autocast(
+            weights.device.type, dtype=self.backbone_dtype if half else None, enabled=half
+        ):
+            for j in self.region_blocks:
+                x, y = inputs[j]
+                r = self.model.core.region_forward(
+                    j, r, (x[i:i + 1], y[i:i + 1]), ctx, bias, pos_region=pos_region
+                )
+                if j in self.mask_head_layers:
+                    out[j] = r[0]
+        return out
 
     def _classification_loss(self, concept_logits, head_logits, targets):
         """Cross-entropy of the concept classifier (+ the mask head), with the
@@ -919,8 +1014,7 @@ class SAN(nn.Module):
         noise level. The side ViT still gets the clean image as its own input.
         concept_out is returned in training too (for the joint classification loss)."""
         t = self.concept_timestep
-        taps = sorted(set(self.feature_layers) | set(self.mask_head_layers))
-        segment_data = {"feature_layers": taps}
+        segment_data = self._mask_head_taps(self.feature_layers)
         self._run_backbone(
             self._noised(image_tensor, self.training), segment_data, timestep=t if t > 0 else None
         )
@@ -941,8 +1035,10 @@ class SAN(nn.Module):
         concept_out = {
             "scores": None,
             "hw": (h, w),
-            "features": {k: feats[k] for k in self.mask_head_layers},
+            "features": {k: feats[k] for k in self.mask_head_layers if k in feats},
             "keep": keep,
+            "block_inputs": segment_data.get("block_inputs"),
+            "block_ctx": segment_data.get("block_ctx"),
         }
         return mask_logits, mask_preds, concept_out
 
