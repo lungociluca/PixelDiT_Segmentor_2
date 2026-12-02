@@ -1,0 +1,26 @@
+# Region tokens with SAN's learned attention bias, joint training end to end.
+#
+# As san_pixeldit_6blocks_region_tokens_joint_246.yaml, with the settings that
+# matched pooling on GT masks (START_BLOCK 6, BIAS_CLAMP 20, centroid RoPE), plus:
+#   BIAS "mask+learned": the side adapter predicts a bias per query and PixelDiT head
+#     for block 6, added to the mask bias. Its last layer starts at zero, so training
+#     starts from the mask-bias model.
+#   DETACH_MASKS False: the classification loss trains the side adapter through the
+#     masks (region-token init, mask bias) and through the learned bias, as in SAN.
+# Learned biases need predicted masks: GT_MASKS True evaluation is refused.
+#
+# train:
+#   python train_net.py --config-file configs/san_pixeldit_6blocks_region_learned_bias_joint_246.yaml --num-gpus 1 OUTPUT_DIR output_6blocks_region_learned_joint_246
+# baseline (pooling block 6, same end-to-end setting):
+#   ... MODEL.CONCEPT.REGION_TOKENS.ENABLED False OUTPUT_DIR output_6blocks_pool_e2e_joint_246
+# ablations: MODEL.CONCEPT.REGION_TOKENS.BIAS learned (SAN: no mask bias) / mask
+_BASE_: san_pixeldit_6blocks_region_tokens_joint_246.yaml
+MODEL:
+  CONCEPT:
+    LORA:
+      DETACH_MASKS: False
+    REGION_TOKENS:
+      START_BLOCK: 6
+      BIAS: "mask+learned"
+      BIAS_CLAMP: 20.0
+      ROPE: "centroid"

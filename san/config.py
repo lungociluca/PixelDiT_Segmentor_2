@@ -223,6 +223,12 @@ def add_san_config(cfg):
     # "mask": bias = clamp(log(mask weight on the patch grid), min=-BIAS_CLAMP), the
     # same for every head (log sigmoid of the mask logits for predicted masks, log
     # of the patch coverage for GT masks).
+    # "learned": SAN's attention bias, predicted by the side adapter per query, per
+    # region-token block and per PixelDiT head (query embedding . per-pixel MLP;
+    # last layer zero-initialised). Needs predicted masks: GT_MASKS False,
+    # LORA.TRAIN_MODE joint, SHARED_PASS. With LORA.DETACH_MASKS only the bias
+    # branch is trained by it, not the side ViT / queries.
+    # "mask+learned": the sum; starts exactly as "mask" (the learned part is 0).
     cfg.MODEL.CONCEPT.REGION_TOKENS.BIAS = "mask"
     cfg.MODEL.CONCEPT.REGION_TOKENS.BIAS_CLAMP = 10.0
     # RoPE of the region tokens (queries and own keys): "centroid" = the 2D RoPE of

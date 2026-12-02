@@ -275,8 +275,18 @@ class SAN(nn.Module):
                 raise ValueError(
                     "MODEL.CONCEPT.REGION_TOKENS runs the frozen blocks without IMAGE_LORA; disable it."
                 )
-            if region_bias != "mask":
-                raise ValueError(f"MODEL.CONCEPT.REGION_TOKENS.BIAS must be 'mask', got {region_bias!r}")
+            if region_bias not in ("mask", "learned", "mask+learned"):
+                raise ValueError(
+                    "MODEL.CONCEPT.REGION_TOKENS.BIAS must be 'mask', 'learned' or 'mask+learned', "
+                    f"got {region_bias!r}"
+                )
+            if "learned" in region_bias and (
+                concept_gt_masks or concept_train_mode != "joint" or not shared_pass
+            ):
+                raise ValueError(
+                    "MODEL.CONCEPT.REGION_TOKENS.BIAS 'learned' comes from the side adapter's queries: it "
+                    "needs predicted masks (GT_MASKS False, LORA.TRAIN_MODE joint) and SHARED_PASS."
+                )
             if region_rope not in ("centroid", "none"):
                 raise ValueError(
                     f"MODEL.CONCEPT.REGION_TOKENS.ROPE must be 'centroid' or 'none', got {region_rope!r}"
@@ -287,6 +297,7 @@ class SAN(nn.Module):
         self.region_start_block = int(region_start_block)
         self.region_bias_clamp = float(region_bias_clamp)
         self.region_rope = region_rope
+        self.region_bias = region_bias
         self.concept_layers = sorted(set(int(k) for k in (concept_layers or [])))
         self.concept_weight_by_objectness = concept_weight_by_objectness
         self.concept_pixel_baseline = concept_pixel_baseline
@@ -496,6 +507,14 @@ class SAN(nn.Module):
             side_adapter_cfg,
             {k: ShapeSpec(channels=hidden_size) for k in self.feature_layers},
         )
+        if region_tokens and "learned" in region_bias:
+            # SAN attention-bias branch: one bias per region-token block and
+            # PixelDiT head. With DETACH_MASKS it trains only itself.
+            self.side_adapter_network.enable_attn_bias(
+                num_layers=len(self.region_blocks),
+                num_heads=self.model.core.num_groups,
+                detach_inputs=concept_detach_masks,
+            )
 
         if self.cls_trainable:
             # Trainable concept path. With TRAIN_MODE "gt_masks", training optimises
@@ -779,7 +798,7 @@ class SAN(nn.Module):
             "block_ctx": segment_data.get("block_ctx"),
         }
 
-    def _head_logits(self, concept_out, i, weights, dataset_name):
+    def _head_logits(self, concept_out, i, weights, dataset_name, query_idx=None):
         """Mask-head class logits (S, K) of image i for mask weights (S, h*w) on
         the patch grid, or None without MASK_HEAD."""
         if self.mask_head is None:
@@ -789,7 +808,7 @@ class SAN(nn.Module):
         concepts = self.concept_embs[dataset_name]
         if sel is not None:
             concepts = concepts[sel]
-        tokens = self._region_token_states(concept_out, i, weights) if self.region_tokens else None
+        tokens = self._region_token_states(concept_out, i, weights, query_idx) if self.region_tokens else None
         feats = {k: v[i] for k, v in concept_out["features"].items()}
         with torch.autocast(weights.device.type, enabled=False):
             return self.mask_head.logits(
@@ -797,11 +816,13 @@ class SAN(nn.Module):
                 tokens=tokens,
             )
 
-    def _region_token_states(self, concept_out, i, weights):
+    def _region_token_states(self, concept_out, i, weights, query_idx=None):
         """REGION_TOKENS: one token per mask of image i, run through the PixelDiT
         blocks self.region_blocks with the frozen image-stream weights and an
         attention bias from its mask. weights: (S, h*w) mask weights in [0, 1] on
         the patch grid (sigmoid of the predicted masks, or GT patch coverage).
+        query_idx: (S,) side-adapter queries of these masks (None = all queries);
+        used by the learned bias (REGION_TOKENS.BIAS learned / mask+learned).
         Returns {block: (S, C)} token states after the MASK_HEAD.LAYERS blocks."""
         inputs, ctx = concept_out["block_inputs"], concept_out["block_ctx"]
         if inputs is None or ctx is None:
@@ -820,8 +841,35 @@ class SAN(nn.Module):
         # Init: mask-weighted mean of the image tokens entering the first block.
         x0 = inputs[self.region_blocks[0]][0][i].float()                       # (h*w, C)
         r = ((w @ x0) / w.sum(-1, keepdim=True).clamp(min=1e-6))[None]          # (1, S, C)
-        # Bias on the image keys, shared by all heads: (1, 1, S, h*w).
-        bias = torch.log(w.clamp(min=1e-12)).clamp(min=-self.region_bias_clamp)[None, None]
+        # Mask bias on the image keys, shared by all heads: (1, 1, S, h*w).
+        mask_bias = None
+        if "mask" in self.region_bias:
+            mask_bias = torch.log(w.clamp(min=1e-12)).clamp(min=-self.region_bias_clamp)[None, None]
+        # Learned bias from the side adapter: (layers, heads, S, h*w), one per block.
+        learned = None
+        if "learned" in self.region_bias:
+            ab = concept_out.get("attn_bias")
+            if ab is None:
+                raise RuntimeError(
+                    "REGION_TOKENS.BIAS 'learned' needs the side adapter's attention bias "
+                    "(predicted masks with SHARED_PASS)."
+                )
+            ab = ab[i]                                                          # (l, H, Q, hs, ws)
+            if query_idx is not None:
+                ab = ab[:, :, query_idx]
+            hw = concept_out["hw"]
+            if tuple(ab.shape[-2:]) != tuple(hw):
+                l, H, S = ab.shape[:3]
+                ab = F.interpolate(
+                    ab.reshape(l * H, S, *ab.shape[-2:]), size=hw, mode="bilinear", align_corners=False
+                ).reshape(l, H, S, *hw)
+            learned = ab.flatten(-2).float()
+
+        def block_bias(k):
+            b = mask_bias
+            if learned is not None:
+                b = learned[k][None] if b is None else b + learned[k][None]
+            return b
         # RoPE at the mask centroids (no gradient into the masks through positions).
         pos_region = None
         if self.region_rope == "centroid":
@@ -831,10 +879,10 @@ class SAN(nn.Module):
         with torch.autocast(
             weights.device.type, dtype=self.backbone_dtype if half else None, enabled=half
         ):
-            for j in self.region_blocks:
+            for k, j in enumerate(self.region_blocks):
                 x, y = inputs[j]
                 r = self.model.core.region_forward(
-                    j, r, (x[i:i + 1], y[i:i + 1]), ctx, bias, pos_region=pos_region
+                    j, r, (x[i:i + 1], y[i:i + 1]), ctx, block_bias(k), pos_region=pos_region
                 )
                 if j in self.mask_head_layers:
                     out[j] = r[0]
@@ -939,6 +987,9 @@ class SAN(nn.Module):
             params = list(self.mask_head.parameters())
             if ref is None and self.image_adapter is not None:
                 params += list(self.image_adapter.parameters())
+            attn_mlp = getattr(self.side_adapter_network.mask_decoder, "attn_mlp", None)
+            if attn_mlp is not None:
+                params += list(attn_mlp.parameters())
             losses["loss_mask_head_cls"] = zero + sum(p.sum() * 0.0 for p in params)
         return losses
 
@@ -996,7 +1047,7 @@ class SAN(nn.Module):
             k: v.detach().float().transpose(1, 2).reshape(v.shape[0], v.shape[-1], h, w)
             for k, v in segment_data["features"].items()
         }
-        mask_preds, mask_logits = self.side_adapter_network(image_tensor, backbone_features)
+        mask_preds, mask_logits = self.side_adapter_network(image_tensor, backbone_features)[:2]
         concept_out = None
         if share_pass:
             concept_out = {
@@ -1030,7 +1081,10 @@ class SAN(nn.Module):
             k: feats[k].detach().float().transpose(1, 2).reshape(feats[k].shape[0], feats[k].shape[-1], h, w)
             for k in self.feature_layers
         }
-        mask_preds, mask_logits = self.side_adapter_network(image_tensor, backbone_features)
+        sa_out = self.side_adapter_network(image_tensor, backbone_features)
+        mask_preds, mask_logits = sa_out[0], sa_out[1]
+        # [B, layers, heads, Q, h, w] learned attention bias (REGION_TOKENS.BIAS learned).
+        attn_bias = sa_out[2] if len(sa_out) > 2 else None
         keep = self.concept_train_vocab.get(dataset_name, (None, None))[0] if self.training else None
         concept_out = {
             "scores": None,
@@ -1039,6 +1093,7 @@ class SAN(nn.Module):
             "keep": keep,
             "block_inputs": segment_data.get("block_inputs"),
             "block_ctx": segment_data.get("block_ctx"),
+            "attn_bias": attn_bias,
         }
         return mask_logits, mask_preds, concept_out
 
@@ -1259,7 +1314,7 @@ class SAN(nn.Module):
                     continue
                 if pixel_logits is not None:
                     logits.append(self.concept_classifier.pool_logits(pixel_logits[i], masks[i, src]))
-                hl = self._head_logits(concept_out, i, masks[i, src], dataset_name)
+                hl = self._head_logits(concept_out, i, masks[i, src], dataset_name, query_idx=src)
                 if hl is not None:
                     head_logits.append(hl)
                 targets.append(classes)
