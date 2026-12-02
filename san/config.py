@@ -187,8 +187,29 @@ def add_san_config(cfg):
     cfg.MODEL.CONCEPT.MASK_HEAD.LAYERS = [2, 3, 4]
     cfg.MODEL.CONCEPT.MASK_HEAD.EMBED_DIM = 768
     cfg.MODEL.CONCEPT.MASK_HEAD.HIDDEN_DIM = 1024
-    # "linear" (less prone to overfitting the training vocabulary) or "mlp".
+    # Text side of the mask head:
+    #   "linear" / "mlp": trainable projection of the class-name vectors (LayerNorm
+    #       + Linear / MLP) into an EMBED_DIM space. Fitted on the training names
+    #       only, so names outside their span can drift (see TEXT_ANCHOR_WEIGHT).
+    #   "frozen": no trainable text side. The class names stay in the text
+    #       encoder's space, standardised (per-dimension mean / std of the anchor
+    #       vocabulary below, fixed); the image MLP maps the masks into that space
+    #       (EMBED_DIM is ignored: the embedding size is the text encoder's).
     cfg.MODEL.CONCEPT.MASK_HEAD.TEXT_PROJ = "linear"
+    # "linear" / "mlp" only: weight of a loss keeping the projected class names'
+    # pairwise cosine similarities close to those of the frozen, standardised
+    # names (logged as loss_mask_head_text_anchor). 0 = off. The loss is a mean
+    # squared difference of cosines (typically 1e-3 .. 1e-1), so weights of about
+    # 1 .. 10 are a reasonable range to try.
+    cfg.MODEL.CONCEPT.MASK_HEAD.TEXT_ANCHOR_WEIGHT = 0.0
+    # Anchor vocabulary = the training classes' names (without
+    # LORA.HOLDOUT_CLASSES) + the names in this file (one per line, '#' comments;
+    # "" = none). It sets the standardisation of "frozen" and the names the anchor
+    # loss runs on. A broad generic noun list helps the anchor reach directions the
+    # training names do not span. Do not put the test datasets' class names in it:
+    # that leaks the test vocabulary. Keep the file unchanged between training and
+    # evaluation: the statistics are recomputed from it when the model is built.
+    cfg.MODEL.CONCEPT.MASK_HEAD.TEXT_ANCHOR_VOCAB = ""
     cfg.MODEL.CONCEPT.MASK_HEAD.INIT_LOGIT_SCALE = 20.0
     cfg.MODEL.CONCEPT.MASK_HEAD.DROPOUT = 0.0
     cfg.MODEL.CONCEPT.MASK_HEAD.LOSS_WEIGHT = 1.0

@@ -154,6 +154,32 @@ def encode_concepts(
     return torch.stack(embs, dim=0), torch.tensor(classes, dtype=torch.long), start
 
 
+def text_standardization(concepts: torch.Tensor, rel_floor: float = 0.01) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Per-dimension mean and std of (N, D) text vectors, for MaskEmbedHead's
+    frozen text space. The std is floored at rel_floor * its median, so that
+    dimensions that barely vary over the vocabulary are not blown up to unit
+    scale (they would then dominate the cosine with noise)."""
+    c = concepts.detach().float()
+    if c.shape[0] < 2:
+        raise ValueError("text_standardization needs at least 2 text vectors.")
+    mean = c.mean(0)
+    std = c.std(0, unbiased=False)
+    return mean, std.clamp(min=rel_floor * std.median().clamp(min=1e-12).item())
+
+
+def load_vocabulary(path: str) -> List[str]:
+    """Class names from a text file: one name per line (comma-separated
+    synonyms allowed, as in the dataset labels); blank lines and lines starting
+    with '#' are skipped, duplicates dropped (first occurrence kept)."""
+    names = []
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if line and not line.startswith("#"):
+                names.append(line)
+    return list(dict.fromkeys(names))
+
+
 def reduce_synonyms(
     scores: torch.Tensor, variant_class: torch.Tensor, num_classes: int, mode: str = "max"
 ) -> torch.Tensor:
@@ -320,6 +346,20 @@ class MaskEmbedHead(nn.Module):
     vectors (the concept embeddings: cleaned names, synonyms, template ensemble)
     by a class-agnostic projection; logits = learned scale * cosine similarity.
     No parameter is tied to a class, so new class names need no retraining.
+
+    Keeping the text side open-vocabulary. A projection trained on the ~170
+    training class names only learns the directions those names span; names
+    outside that span (most of ADE-150) can land anywhere. Two remedies:
+      - text_proj "frozen": no trainable text side at all. The class names stay
+        in the text encoder's own space, standardised with fixed per-dimension
+        statistics of a reference vocabulary (centring removes the large common
+        component of the hidden states, scaling tames their outlier dimensions);
+        the image MLP maps the masks into that space (embed_dim = text_dim), as
+        SAN maps its masks into frozen CLIP.
+      - text_proj "linear" / "mlp" + text_anchor_loss: the projection stays
+        trainable, but the cosine similarities between projected names are pulled
+        towards those of the frozen (standardised) names, over the anchor
+        vocabulary, so the projection cannot reshape the text space freely.
     """
 
     def __init__(
@@ -332,10 +372,25 @@ class MaskEmbedHead(nn.Module):
         text_proj: str = "linear",
         init_logit_scale: float = 20.0,
         dropout: float = 0.0,
+        text_mean: torch.Tensor = None,
+        text_std: torch.Tensor = None,
+        anchor_concepts: torch.Tensor = None,
     ):
+        """text_mean / text_std: (text_dim,) fixed standardisation of the text
+        vectors (required for "frozen"; also the reference space of the anchor
+        loss). anchor_concepts: (M, text_dim) text vectors the anchor loss runs
+        on (None = no anchor loss). All three are non-persistent buffers: they are
+        recomputed from the class names when the model is built, so checkpoints
+        do not carry them and older checkpoints still load."""
         super().__init__()
-        if text_proj not in ("linear", "mlp"):
-            raise ValueError(f"MODEL.CONCEPT.MASK_HEAD.TEXT_PROJ must be 'linear' or 'mlp', got {text_proj!r}")
+        if text_proj not in ("linear", "mlp", "frozen"):
+            raise ValueError(
+                f"MODEL.CONCEPT.MASK_HEAD.TEXT_PROJ must be 'linear', 'mlp' or 'frozen', got {text_proj!r}"
+            )
+        if text_proj == "frozen" and (text_mean is None or text_std is None):
+            raise ValueError("MaskEmbedHead: text_proj 'frozen' needs text_mean and text_std.")
+        if text_proj == "frozen":
+            embed_dim = text_dim  # the masks are embedded straight into the text space
         self.layer_norms = nn.ModuleList(nn.LayerNorm(feat_dim) for _ in range(num_layers))
         self.layer_logits = nn.Parameter(torch.zeros(num_layers))
         self.img_mlp = nn.Sequential(
@@ -344,14 +399,31 @@ class MaskEmbedHead(nn.Module):
             nn.Dropout(dropout),
             nn.Linear(hidden_dim, embed_dim),
         )
-        # The text-encoder hidden states have a large, uneven scale: normalise first.
-        text_layers = [nn.LayerNorm(text_dim)]
-        if text_proj == "linear":
-            text_layers.append(nn.Linear(text_dim, embed_dim))
-        else:
-            text_layers += [nn.Linear(text_dim, hidden_dim), nn.GELU(), nn.Linear(hidden_dim, embed_dim)]
-        self.text_proj = nn.Sequential(*text_layers)
+        self.text_proj = None
+        if text_proj != "frozen":
+            # The text-encoder hidden states have a large, uneven scale: normalise first.
+            text_layers = [nn.LayerNorm(text_dim)]
+            if text_proj == "linear":
+                text_layers.append(nn.Linear(text_dim, embed_dim))
+            else:
+                text_layers += [nn.Linear(text_dim, hidden_dim), nn.GELU(), nn.Linear(hidden_dim, embed_dim)]
+            self.text_proj = nn.Sequential(*text_layers)
         self.logit_scale = nn.Parameter(torch.tensor(math.log(init_logit_scale)))
+        self.register_buffer(
+            "text_mean",
+            torch.zeros(text_dim) if text_mean is None else text_mean.detach().float().clone(),
+            persistent=False,
+        )
+        self.register_buffer(
+            "text_std",
+            torch.ones(text_dim) if text_std is None else text_std.detach().float().clone(),
+            persistent=False,
+        )
+        self.register_buffer(
+            "anchor_concepts",
+            torch.zeros(0, text_dim) if anchor_concepts is None else anchor_concepts.detach().float().clone(),
+            persistent=False,
+        )
 
     def mask_embeddings(self, features: Dict[int, torch.Tensor], weights: torch.Tensor) -> torch.Tensor:
         """features: {layer: (P, C)} of one image, weights: (Q, P) mask weights
@@ -375,9 +447,31 @@ class MaskEmbedHead(nn.Module):
             pooled = pooled + w[j] * self.layer_norms[j](tokens[k].float())
         return F.normalize(self.img_mlp(pooled), dim=-1)
 
+    def reference_text(self, concepts: torch.Tensor) -> torch.Tensor:
+        """(N, text_dim) concept vectors -> (N, text_dim) unit-norm vectors in the
+        frozen text space (fixed standardisation, nothing trained)."""
+        return F.normalize((concepts.float() - self.text_mean) / self.text_std, dim=-1)
+
     def text_embeddings(self, concepts: torch.Tensor) -> torch.Tensor:
         """(N, text_dim) concept vectors -> (N, embed_dim) unit-norm embeddings."""
+        if self.text_proj is None:
+            return self.reference_text(concepts)
         return F.normalize(self.text_proj(concepts.float()), dim=-1)
+
+    def text_anchor_loss(self, max_concepts: int = 1024):
+        """Mean squared difference between the pairwise cosine similarities of
+        the projected anchor names and those of the same names in the frozen
+        text space (diagonal left out); at most max_concepts random names per
+        call. None when there is nothing to anchor ("frozen", or no anchors)."""
+        c = self.anchor_concepts
+        if self.text_proj is None or c.shape[0] < 2:
+            return None
+        if c.shape[0] > max_concepts:
+            c = c[torch.randperm(c.shape[0], device=c.device)[:max_concepts]]
+        ref = self.reference_text(c)
+        proj = self.text_embeddings(c)
+        off = ~torch.eye(c.shape[0], dtype=torch.bool, device=c.device)
+        return F.mse_loss((proj @ proj.t())[off], (ref @ ref.t())[off])
 
     def logits(self, features, weights, concepts, variant_class, num_classes, reduce="max", tokens=None):
         """-> (Q, K) class logits of the masks (synonyms combined per class).

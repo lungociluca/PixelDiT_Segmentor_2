@@ -23,7 +23,9 @@ from .concept_classifier import (
     encode_concepts,
     ensemble_probs,
     instruction_prefix,
+    load_vocabulary,
     reduce_synonyms,
+    text_standardization,
 )
 from .criterion import SetCriterion
 from .matcher import HungarianMatcher
@@ -213,6 +215,8 @@ class SAN(nn.Module):
         mask_head_embed_dim: int = 768,
         mask_head_hidden_dim: int = 1024,
         mask_head_text_proj: str = "linear",
+        mask_head_text_anchor_weight: float = 0.0,
+        mask_head_text_anchor_vocab: str = "",
         mask_head_init_logit_scale: float = 20.0,
         mask_head_dropout: float = 0.0,
         mask_head_loss_weight: float = 1.0,
@@ -353,6 +357,16 @@ class SAN(nn.Module):
             raise ValueError(f"MODEL.CONCEPT.MASK_HEAD.ENSEMBLE_ALPHA must be in [0, 1], got {mask_head_ensemble_alpha}")
         self.mask_head_loss_weight = mask_head_loss_weight
         self.mask_head_alpha = mask_head_ensemble_alpha
+        if mask_head_text_anchor_weight < 0:
+            raise ValueError(
+                f"MODEL.CONCEPT.MASK_HEAD.TEXT_ANCHOR_WEIGHT must be >= 0, got {mask_head_text_anchor_weight}"
+            )
+        if mask_head_text_anchor_weight > 0 and mask_head_text_proj == "frozen":
+            raise ValueError(
+                "MODEL.CONCEPT.MASK_HEAD.TEXT_ANCHOR_WEIGHT anchors a trainable text projection; "
+                "with TEXT_PROJ 'frozen' there is none. Set one of the two."
+            )
+        self.mask_head_text_anchor_weight = mask_head_text_anchor_weight if mask_head else 0.0
         if region_tokens and not 1 <= self.region_start_block <= (self.mask_head_layers or [0])[0]:
             raise ValueError(
                 f"MODEL.CONCEPT.REGION_TOKENS.START_BLOCK ({self.region_start_block}) must be in "
@@ -424,6 +438,7 @@ class SAN(nn.Module):
             )
         self.concept_synonym_reduce = concept_synonym_reduce
         self.concept_position = 0
+        extra_anchor_embs = None  # MASK_HEAD.TEXT_ANCHOR_VOCAB names, encoded below
         self.concept_classifier = None
         if concept_enabled and not mask_head_only:
             self.concept_classifier = ConceptMaskClassifier(
@@ -452,6 +467,29 @@ class SAN(nn.Module):
                 )
                 self.concept_embs[name] = embs
                 self.concept_variant_class[name] = variant_class.to(local_config.device)
+            if mask_head and mask_head_text_anchor_vocab:
+                # Extra anchor names for the mask head's text side (encoded like the
+                # class names; needs the text encoder, dropped below).
+                extra_names = load_vocabulary(mask_head_text_anchor_vocab)
+                if not extra_names:
+                    raise ValueError(
+                        f"MODEL.CONCEPT.MASK_HEAD.TEXT_ANCHOR_VOCAB {mask_head_text_anchor_vocab!r} holds no names."
+                    )
+                extra_anchor_embs, _, _ = encode_concepts(
+                    self.tokenizer,
+                    self.text_encoder,
+                    extra_names,
+                    template=templates,
+                    pool=concept_pool,
+                    device=local_config.device,
+                    context=context,
+                    clean_names=concept_clean_names,
+                    split_synonyms=concept_split_synonyms,
+                )
+                get_root_logger().info(
+                    f"Mask head anchor vocabulary: {len(extra_names)} extra names "
+                    f"({extra_anchor_embs.shape[0]} variants) from {mask_head_text_anchor_vocab}"
+                )
             get_root_logger().info(
                 ("Mask-head-only classifier, " if mask_head_only else "")
                 + f"Concept classifier: PixelDiT layers {self.concept_layers}, "
@@ -529,6 +567,20 @@ class SAN(nn.Module):
                 self.side_adapter_network.requires_grad_(False)
             if mask_head:
                 text_dim = next(iter(self.concept_embs.values())).shape[-1]
+                # Anchor vocabulary: training names (held-out classes excluded) +
+                # MASK_HEAD.TEXT_ANCHOR_VOCAB. Sets the frozen text space's
+                # standardisation and the names the anchor loss runs on.
+                anchor = []
+                for name in train_dataset_names:
+                    embs = self.concept_embs[name].to(local_config.device)
+                    if name in self.concept_train_vocab:
+                        keep, _ = self.concept_train_vocab[name]
+                        embs = embs[torch.isin(self.concept_variant_class[name], keep)]
+                    anchor.append(embs)
+                if extra_anchor_embs is not None:
+                    anchor.append(extra_anchor_embs.to(local_config.device))
+                anchor = torch.cat(anchor).float()
+                text_mean, text_std = text_standardization(anchor)
                 self.mask_head = MaskEmbedHead(
                     hidden_size,
                     text_dim,
@@ -538,6 +590,13 @@ class SAN(nn.Module):
                     text_proj=mask_head_text_proj,
                     init_logit_scale=mask_head_init_logit_scale,
                     dropout=mask_head_dropout,
+                    text_mean=text_mean,
+                    text_std=text_std,
+                    anchor_concepts=anchor if self.mask_head_text_anchor_weight > 0 else None,
+                )
+                get_root_logger().info(
+                    f"Mask head text side: {mask_head_text_proj}, anchor vocabulary {anchor.shape[0]} "
+                    f"names, anchor loss weight {self.mask_head_text_anchor_weight}"
                 )
             if image_lora:
                 # Same low-rank form as the concept adapter, on qkv_x / proj_x of
@@ -635,6 +694,8 @@ class SAN(nn.Module):
             "mask_head_embed_dim": cfg.MODEL.CONCEPT.MASK_HEAD.EMBED_DIM,
             "mask_head_hidden_dim": cfg.MODEL.CONCEPT.MASK_HEAD.HIDDEN_DIM,
             "mask_head_text_proj": cfg.MODEL.CONCEPT.MASK_HEAD.TEXT_PROJ,
+            "mask_head_text_anchor_weight": cfg.MODEL.CONCEPT.MASK_HEAD.TEXT_ANCHOR_WEIGHT,
+            "mask_head_text_anchor_vocab": cfg.MODEL.CONCEPT.MASK_HEAD.TEXT_ANCHOR_VOCAB,
             "mask_head_init_logit_scale": cfg.MODEL.CONCEPT.MASK_HEAD.INIT_LOGIT_SCALE,
             "mask_head_dropout": cfg.MODEL.CONCEPT.MASK_HEAD.DROPOUT,
             "mask_head_loss_weight": cfg.MODEL.CONCEPT.MASK_HEAD.LOSS_WEIGHT,
@@ -899,6 +960,7 @@ class SAN(nn.Module):
             losses["loss_mask_head_cls"] = self.mask_head_loss_weight * F.cross_entropy(
                 head_logits, targets, label_smoothing=ls
             )
+            losses.update(self._text_anchor_loss())
         try:
             from detectron2.utils.events import get_event_storage
 
@@ -991,7 +1053,21 @@ class SAN(nn.Module):
             if attn_mlp is not None:
                 params += list(attn_mlp.parameters())
             losses["loss_mask_head_cls"] = zero + sum(p.sum() * 0.0 for p in params)
+            # Depends on the class names only, not on the batch: keep it as is.
+            losses.update(self._text_anchor_loss())
         return losses
+
+    def _text_anchor_loss(self):
+        """{"loss_mask_head_text_anchor": weighted loss} when MASK_HEAD.TEXT_ANCHOR_WEIGHT
+        > 0 (the projected class names' cosine structure vs. the frozen text space),
+        else {}."""
+        if self.mask_head is None or self.mask_head_text_anchor_weight <= 0:
+            return {}
+        with torch.autocast(self.mask_head.text_mean.device.type, enabled=False):
+            loss = self.mask_head.text_anchor_loss()
+        if loss is None:
+            return {}
+        return {"loss_mask_head_text_anchor": self.mask_head_text_anchor_weight * loss}
 
     def call_model(self, image_tensor, dataset_name):
         # Autocast here too (not only in the training loop) because evaluation runs
@@ -1150,7 +1226,9 @@ class SAN(nn.Module):
                     concept_out=concept_out if self.shared_pass else None,
                 )
                 for k, v in cls_losses.items():
-                    losses[k] = self.concept_loss_weight * v
+                    # The text anchor already carries its own weight
+                    # (MASK_HEAD.TEXT_ANCHOR_WEIGHT), the same in every train mode.
+                    losses[k] = v if k == "loss_mask_head_text_anchor" else self.concept_loss_weight * v
             return losses
         else:
             mask_preds = mask_preds[-1]
