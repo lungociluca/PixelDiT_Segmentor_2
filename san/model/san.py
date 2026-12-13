@@ -243,6 +243,8 @@ class SAN(nn.Module):
         prompt_instruction_context: bool = True,
         prompt_order: str = "area",
         prompt_encoder_device: str = "",
+        mask_head_space: str = "text",
+        mask_head_attn_output: str = "pre_proj",
     ):
         super().__init__()
         self.size_divisibility = 16
@@ -377,6 +379,21 @@ class SAN(nn.Module):
                 "with TEXT_PROJ 'frozen' there is none. Set one of the two."
             )
         self.mask_head_text_anchor_weight = mask_head_text_anchor_weight if mask_head else 0.0
+        # MASK_HEAD.SPACE: compare in the text-encoder space, or in the attention
+        # output space of the MASK_HEAD.LAYERS blocks (concept tokens vs masks).
+        if mask_head_space not in ("text", "attention"):
+            raise ValueError(f"MODEL.CONCEPT.MASK_HEAD.SPACE must be 'text' or 'attention', got {mask_head_space!r}")
+        if mask_head_attn_output not in ("pre_proj", "post_proj"):
+            raise ValueError(
+                f"MODEL.CONCEPT.MASK_HEAD.ATTN_OUTPUT must be 'pre_proj' or 'post_proj', got {mask_head_attn_output!r}"
+            )
+        if mask_head and mask_head_space == "attention" and self.mask_head_text_anchor_weight > 0:
+            raise ValueError(
+                "MODEL.CONCEPT.MASK_HEAD.TEXT_ANCHOR_WEIGHT anchors text-encoder vectors; with SPACE "
+                "'attention' the class vectors are attention outputs. Set it to 0."
+            )
+        self.mask_head_space = mask_head_space if mask_head else "text"
+        self.mask_head_attn_output = mask_head_attn_output
         if region_tokens and not 1 <= self.region_start_block <= (self.mask_head_layers or [0])[0]:
             raise ValueError(
                 f"MODEL.CONCEPT.REGION_TOKENS.START_BLOCK ({self.region_start_block}) must be in "
@@ -614,6 +631,7 @@ class SAN(nn.Module):
                 self.side_adapter_network.requires_grad_(False)
             if mask_head:
                 text_dim = next(iter(self.concept_embs.values())).shape[-1]
+                attn_space = self.mask_head_space == "attention"
                 # Anchor vocabulary: training names (held-out classes excluded) +
                 # MASK_HEAD.TEXT_ANCHOR_VOCAB. Sets the frozen text space's
                 # standardisation and the names the anchor loss runs on.
@@ -628,6 +646,11 @@ class SAN(nn.Module):
                     anchor.append(extra_anchor_embs.to(local_config.device))
                 anchor = torch.cat(anchor).float()
                 text_mean, text_std = text_standardization(anchor)
+                if attn_space:
+                    # Class vectors = concept attention outputs (hidden_size per
+                    # layer, concatenated), standardised per image.
+                    text_dim = hidden_size * len(self.mask_head_layers)
+                    text_mean = text_std = None
                 self.mask_head = MaskEmbedHead(
                     hidden_size,
                     text_dim,
@@ -640,11 +663,21 @@ class SAN(nn.Module):
                     text_mean=text_mean,
                     text_std=text_std,
                     anchor_concepts=anchor if self.mask_head_text_anchor_weight > 0 else None,
+                    text_stats="per_call" if attn_space else "fixed",
                 )
-                get_root_logger().info(
-                    f"Mask head text side: {mask_head_text_proj}, anchor vocabulary {anchor.shape[0]} "
-                    f"names, anchor loss weight {self.mask_head_text_anchor_weight}"
-                )
+                if attn_space:
+                    get_root_logger().info(
+                        f"Mask head space: attention outputs ({mask_head_attn_output}) of PixelDiT blocks "
+                        f"{self.mask_head_layers}; classes = concept tokens, masks = "
+                        f"{'region tokens' if region_tokens else 'pooled image tokens'}; text side "
+                        f"{mask_head_text_proj}"
+                        + (" (standardised per image)" if mask_head_text_proj == "frozen" else "")
+                    )
+                else:
+                    get_root_logger().info(
+                        f"Mask head text side: {mask_head_text_proj}, anchor vocabulary {anchor.shape[0]} "
+                        f"names, anchor loss weight {self.mask_head_text_anchor_weight}"
+                    )
             if image_lora:
                 # Same low-rank form as the concept adapter, on qkv_x / proj_x of
                 # every block the concept pass runs. Zero-initialised up projections:
@@ -765,6 +798,8 @@ class SAN(nn.Module):
             "prompt_instruction_context": cfg.MODEL.PIXELDIT.PROMPT.INSTRUCTION_CONTEXT,
             "prompt_order": cfg.MODEL.PIXELDIT.PROMPT.ORDER,
             "prompt_encoder_device": cfg.MODEL.PIXELDIT.PROMPT.ENCODER_DEVICE,
+            "mask_head_space": cfg.MODEL.CONCEPT.MASK_HEAD.SPACE,
+            "mask_head_attn_output": cfg.MODEL.CONCEPT.MASK_HEAD.ATTN_OUTPUT,
         }
     
     def embed_condition(self, prompts, with_chi_window=False):
@@ -939,13 +974,27 @@ class SAN(nn.Module):
             "concept_cosine": self.concept_cosine,
         }
 
-    def _mask_head_taps(self, extra_layers=()):
+    def _mask_head_taps(self, extra_layers=(), dataset_name=None, keep=None):
         """segment_data requesting what the mask head reads from a backbone pass:
         the image tokens after MASK_HEAD.LAYERS, or with REGION_TOKENS the inputs
-        of the region-token blocks (+ extra_layers as image-token taps)."""
+        of the region-token blocks (+ extra_layers as image-token taps).
+        MASK_HEAD.SPACE "attention": also the concept tokens of `dataset_name`
+        (the classes `keep`, None = all) and their attention outputs at
+        MASK_HEAD.LAYERS (+ the image tokens' ones, without REGION_TOKENS)."""
+        attn = self.mask_head_space == "attention"
         if self.region_tokens:
-            return {"feature_layers": sorted(set(extra_layers)), "block_input_layers": list(self.region_blocks)}
-        return {"feature_layers": sorted(set(extra_layers) | set(self.mask_head_layers))}
+            taps = {"feature_layers": sorted(set(extra_layers)), "block_input_layers": list(self.region_blocks)}
+        elif attn:
+            taps = {"feature_layers": sorted(set(extra_layers)), "image_attn_layers": list(self.mask_head_layers)}
+        else:
+            return {"feature_layers": sorted(set(extra_layers) | set(self.mask_head_layers))}
+        if attn:
+            if dataset_name is None:
+                raise ValueError("MASK_HEAD.SPACE 'attention': the pass needs the dataset's concepts.")
+            taps.update(self._concept_inputs(dataset_name, keep))
+            taps["concept_feature_layers"] = list(self.mask_head_layers)
+            taps["attn_space"] = self.mask_head_attn_output
+        return taps
 
     def _noised(self, image_tensor, train):
         """The image noised to MODEL.CONCEPT.TIMESTEP: (1 - t) * image + t * noise.
@@ -973,7 +1022,7 @@ class SAN(nn.Module):
         cond:  PixelDiT condition (prompt_condition; None = default prompt)."""
         t = self.concept_timestep
         x = self._noised(image_tensor, train)
-        segment_data = self._mask_head_taps()
+        segment_data = self._mask_head_taps(dataset_name=dataset_name, keep=keep)
         if self.mask_head_only:
             if dataset_name not in self.concept_embs:
                 raise KeyError(f"No concept embeddings for '{dataset_name}'.")
@@ -999,6 +1048,10 @@ class SAN(nn.Module):
             # REGION_TOKENS: {block: (s, y)} cached block inputs and the block context.
             "block_inputs": segment_data.get("block_inputs"),
             "block_ctx": segment_data.get("block_ctx"),
+            # MASK_HEAD.SPACE "attention": {layer: (B, N, hidden)} concept and
+            # {layer: (B, h*w, hidden)} image attention outputs.
+            "concept_features": segment_data.get("concept_features"),
+            "image_attn_features": segment_data.get("image_attn_features"),
         }
 
     def _head_logits(self, concept_out, i, weights, dataset_name, query_idx=None):
@@ -1008,11 +1061,21 @@ class SAN(nn.Module):
             return None
         keep = concept_out.get("keep")
         sel, variant_class, num_classes = self._concept_variants(dataset_name, keep)
-        concepts = self.concept_embs[dataset_name]
-        if sel is not None:
-            concepts = concepts[sel]
         tokens = self._region_token_states(concept_out, i, weights, query_idx) if self.region_tokens else None
-        feats = {k: v[i] for k, v in concept_out["features"].items()}
+        if self.mask_head_space == "attention":
+            # Both sides in the attention output space of MASK_HEAD.LAYERS: the
+            # concepts of this pass (already the `keep` selection), concatenated
+            # over the layers; the masks as region tokens or pooled image tokens.
+            cf, iaf = concept_out.get("concept_features"), concept_out.get("image_attn_features")
+            if cf is None or (tokens is None and iaf is None):
+                raise RuntimeError("MASK_HEAD.SPACE 'attention': the pass returned no attention outputs.")
+            concepts = torch.cat([cf[k][i].float() for k in self.mask_head_layers], dim=-1)
+            feats = {k: v[i] for k, v in iaf.items()} if tokens is None else {}
+        else:
+            concepts = self.concept_embs[dataset_name]
+            if sel is not None:
+                concepts = concepts[sel]
+            feats = {k: v[i] for k, v in concept_out["features"].items()}
         with torch.autocast(weights.device.type, enabled=False):
             return self.mask_head.logits(
                 feats, weights, concepts, variant_class, num_classes, self.concept_synonym_reduce,
@@ -1026,7 +1089,8 @@ class SAN(nn.Module):
         the patch grid (sigmoid of the predicted masks, or GT patch coverage).
         query_idx: (S,) side-adapter queries of these masks (None = all queries);
         used by the learned bias (REGION_TOKENS.BIAS learned / mask+learned).
-        Returns {block: (S, C)} token states after the MASK_HEAD.LAYERS blocks."""
+        Returns {block: (S, C)} token states after the MASK_HEAD.LAYERS blocks, or
+        with MASK_HEAD.SPACE "attention" their attention outputs in those blocks."""
         inputs, ctx = concept_out["block_inputs"], concept_out["block_ctx"]
         if inputs is None or ctx is None:
             raise RuntimeError("REGION_TOKENS: the backbone pass did not cache the block inputs.")
@@ -1082,12 +1146,18 @@ class SAN(nn.Module):
         with torch.autocast(
             weights.device.type, dtype=self.backbone_dtype if half else None, enabled=half
         ):
+            attn = self.mask_head_space == "attention"
             for k, j in enumerate(self.region_blocks):
                 x, y = inputs[j]
+                tap = attn and j in self.mask_head_layers
                 r = self.model.core.region_forward(
-                    j, r, (x[i:i + 1], y[i:i + 1]), ctx, block_bias(k), pos_region=pos_region
+                    j, r, (x[i:i + 1], y[i:i + 1]), ctx, block_bias(k), pos_region=pos_region,
+                    return_attn=self.mask_head_attn_output if tap else None,
                 )
-                if j in self.mask_head_layers:
+                if tap:
+                    r, a = r
+                    out[j] = a[0]
+                elif j in self.mask_head_layers:
                     out[j] = r[0]
         return out
 
@@ -1283,7 +1353,8 @@ class SAN(nn.Module):
         noise level. The side ViT still gets the clean image as its own input.
         concept_out is returned in training too (for the joint classification loss)."""
         t = self.concept_timestep
-        segment_data = self._mask_head_taps(self.feature_layers)
+        keep = self.concept_train_vocab.get(dataset_name, (None, None))[0] if self.training else None
+        segment_data = self._mask_head_taps(self.feature_layers, dataset_name, keep)
         self._run_backbone(
             self._noised(image_tensor, self.training), segment_data, timestep=t if t > 0 else None,
             cond=cond,
@@ -1304,7 +1375,6 @@ class SAN(nn.Module):
         mask_preds, mask_logits = sa_out[0], sa_out[1]
         # [B, layers, heads, Q, h, w] learned attention bias (REGION_TOKENS.BIAS learned).
         attn_bias = sa_out[2] if len(sa_out) > 2 else None
-        keep = self.concept_train_vocab.get(dataset_name, (None, None))[0] if self.training else None
         concept_out = {
             "scores": None,
             "hw": (h, w),
@@ -1313,6 +1383,8 @@ class SAN(nn.Module):
             "block_inputs": segment_data.get("block_inputs"),
             "block_ctx": segment_data.get("block_ctx"),
             "attn_bias": attn_bias,
+            "concept_features": segment_data.get("concept_features"),
+            "image_attn_features": segment_data.get("image_attn_features"),
         }
         return mask_logits, mask_preds, concept_out
 

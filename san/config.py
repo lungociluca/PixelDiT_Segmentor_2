@@ -210,6 +210,29 @@ def add_san_config(cfg):
     # that leaks the test vocabulary. Keep the file unchanged between training and
     # evaluation: the statistics are recomputed from it when the model is built.
     cfg.MODEL.CONCEPT.MASK_HEAD.TEXT_ANCHOR_VOCAB = ""
+    # Space the masks and the class names are compared in:
+    #   "text":      the class names are the frozen text-encoder (Gemma) vectors;
+    #                the image side is the block output after MASK_HEAD.LAYERS
+    #                (pooled image tokens, or the region-token states).
+    #   "attention": both sides are attention outputs of the MASK_HEAD.LAYERS
+    #                blocks. Class names: one concept token per name (its
+    #                text-encoder vector through PixelDiT's text projection, as in
+    #                CONCEPT.LORA's ConceptAttention), run through the frozen text
+    #                stream of blocks 1..max(LAYERS) in the same pass, attending to
+    #                the image tokens and to each other (the image never attends to
+    #                them); their attention output at LAYERS. Masks: the region
+    #                tokens' attention output at LAYERS (REGION_TOKENS), else the
+    #                image tokens' attention outputs pooled over the mask. The class
+    #                vectors depend on the image; with TEXT_PROJ "frozen" they are
+    #                standardised over the vocabulary of each image (fixed
+    #                statistics are not possible). Several LAYERS are concatenated.
+    #                Not with TEXT_ANCHOR_WEIGHT (its anchors are text vectors).
+    cfg.MODEL.CONCEPT.MASK_HEAD.SPACE = "text"
+    # "attention" only: "pre_proj" = the attention outputs before the output
+    # projections (image / region queries and concept queries mix the same value
+    # vectors there, so one shared space); "post_proj" = after proj_x (image,
+    # region tokens) and proj_y (concepts), as CONCEPT.LORA's concept scores.
+    cfg.MODEL.CONCEPT.MASK_HEAD.ATTN_OUTPUT = "pre_proj"
     cfg.MODEL.CONCEPT.MASK_HEAD.INIT_LOGIT_SCALE = 20.0
     cfg.MODEL.CONCEPT.MASK_HEAD.DROPOUT = 0.0
     cfg.MODEL.CONCEPT.MASK_HEAD.LOSS_WEIGHT = 1.0

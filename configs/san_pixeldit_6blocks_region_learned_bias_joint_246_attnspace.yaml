@@ -1,0 +1,29 @@
+# Mask head compared in PixelDiT's block-6 attention output space, frozen text side.
+#
+# As san_pixeldit_6blocks_region_learned_bias_joint_246.yaml + MASK_HEAD.TEXT_PROJ
+# frozen, but the class names are no longer the frozen Gemma vectors:
+#   classes: one concept token per class name (its Gemma vector through PixelDiT's
+#            text projection) runs through the frozen text stream of blocks 1..6 in
+#            the shared pass, attending to the image tokens and to the other
+#            concepts (the image never attends to them). Its block-6 attention
+#            output is the class vector, standardised over the vocabulary of each
+#            image (TEXT_PROJ frozen: nothing trained on the text side).
+#   masks:   the region tokens' block-6 attention output (instead of their state
+#            after block 6), through the trained LayerNorm + MLP of the mask head.
+#   ATTN_OUTPUT pre_proj: before the output projections, where image / region and
+#            concept queries mix the same value vectors; post_proj = after
+#            proj_x / proj_y.
+#
+# train:
+#   python train_net.py --config-file configs/san_pixeldit_6blocks_region_learned_bias_joint_246_attnspace.yaml --num-gpus 1 OUTPUT_DIR output_6blocks_region_learned_joint_246_attnspace
+# baseline: the same base with MODEL.CONCEPT.MASK_HEAD.TEXT_PROJ frozen (Gemma space).
+# ablations: MODEL.CONCEPT.MASK_HEAD.ATTN_OUTPUT post_proj /
+#   MODEL.CONCEPT.MASK_HEAD.TEXT_PROJ linear (trainable text projection of the
+#   concept attention outputs) / MODEL.PIXELDIT.PROMPT.MODE gt_classes.
+_BASE_: san_pixeldit_6blocks_region_learned_bias_joint_246.yaml
+MODEL:
+  CONCEPT:
+    MASK_HEAD:
+      TEXT_PROJ: "frozen"
+      SPACE: "attention"
+      ATTN_OUTPUT: "pre_proj"

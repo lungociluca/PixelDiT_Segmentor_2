@@ -74,7 +74,10 @@ class MMDiTJointAttention(nn.Module):
         # arXiv:2502.04320). They go through the text-stream weights and attend to
         # the image tokens and to each other; image and prompt tokens never attend
         # to them, so out_x / out_y are exactly what they are without concepts.
-        # With concepts the return value is (out_x, out_y, out_concept).
+        # With concepts the return value is (out_x, out_y, out_concept, raw_x,
+        # raw_concept), raw_* being the attention outputs before the output
+        # projections proj_x / proj_y: per head, a convex combination of the same
+        # value vectors for image and concept queries, i.e. one shared space.
         B, Nx, C = x.shape
         By, Ny, Cy = y.shape
         assert B == By and C == Cy, "x and y must share batch and channel dims"
@@ -114,6 +117,7 @@ class MMDiTJointAttention(nn.Module):
 
         out_y = out_y.transpose(1, 2).reshape(B, Ny, C)
         out_x = out_x.transpose(1, 2).reshape(B, Nx, C)
+        raw_x = out_x
 
         if image_adapter is not None:
             out_x = self.proj_drop_x(self.proj_x(out_x) + image_adapter.proj(self.block_id, out_x))
@@ -144,13 +148,15 @@ class MMDiTJointAttention(nn.Module):
             qc, torch.cat([kx, kc], dim=2), torch.cat([vx, vc], dim=2), dropout_p=0.0
         )
         out_c = out_c.transpose(1, 2).reshape(B, Nc, C)
+        raw_c = out_c
         proj_c = self.proj_y(out_c)
         if concept_adapter is not None:
             proj_c = proj_c + concept_adapter.proj(self.block_id, out_c)
         out_c = self.proj_drop_y(proj_c)
-        return out_x, out_y, out_c
+        return out_x, out_y, out_c, raw_x, raw_c
 
-    def region_attention(self, r, x, y, pos_img, pos_txt=None, attn_mask=None, bias=None, pos_region=None):
+    def region_attention(self, r, x, y, pos_img, pos_txt=None, attn_mask=None, bias=None, pos_region=None,
+                         return_raw=False):
         """SAN-style region tokens: attention output of the region tokens r
         (B, Q, C), already normalised/modulated like image tokens, through the
         image-stream weights (qkv_x, q/k_norm_x, proj_x). Every region token
@@ -167,6 +173,7 @@ class MMDiTJointAttention(nn.Module):
         attn_mask: the joint bool mask of the image stream ((B, 1, 1, Ny + Nx),
                    True = attend) or None.
         bias:      (B or 1, H or 1, Q, Nx) additive attention bias on the image keys.
+        return_raw: also return the output before proj_x: (out, raw).
         """
         B, Nx, C = x.shape
         Ny, Nr, H = y.shape[1], r.shape[1], self.num_heads
@@ -209,7 +216,8 @@ class MMDiTJointAttention(nn.Module):
         v = torch.cat([vy, vx, vr], dim=2)
         out = F.scaled_dot_product_attention(qr, k.to(qr.dtype), v.to(qr.dtype), attn_mask=mask)
         out = out.transpose(1, 2).reshape(B, Nr, C)
-        return self.proj_drop_x(self.proj_x(out))
+        proj = self.proj_drop_x(self.proj_x(out))
+        return (proj, out) if return_raw else proj
 
 class MMDiTBlockT2I(nn.Module):
     def __init__(self, hidden_size, groups, mlp_ratio=4.0, adaLN_modulation_img=None, adaLN_modulation_txt=None, block_id=-1):
@@ -238,10 +246,12 @@ class MMDiTBlockT2I(nn.Module):
     def forward(self, x, y, c, pos_img, pos_txt=None, attn_mask=None, concept=None, pos_concept=None,
                 concept_adapter=None, image_adapter=None):
         # Without `concept`: returns (x, y), as before.
-        # With `concept` (B, K, hidden): returns (x, y, concept, attn_x, attn_concept),
-        # where concept has been updated by the text-stream layers and attn_x /
-        # attn_concept are this block's attention outputs for the image and concept
-        # tokens (the "attention output space" ConceptAttention compares in).
+        # With `concept` (B, K, hidden): returns (x, y, concept, attn_x, attn_concept,
+        # raw_x, raw_concept), where concept has been updated by the text-stream
+        # layers and attn_x / attn_concept are this block's attention outputs for the
+        # image and concept tokens after the output projections (the "attention
+        # output space" ConceptAttention compares in); raw_x / raw_concept the same
+        # before the projections.
         shift_msa_x, scale_msa_x, gate_msa_x, shift_mlp_x, scale_mlp_x, gate_mlp_x = self.adaLN_modulation_img(c).chunk(6, dim=-1)
         shift_msa_y, scale_msa_y, gate_msa_y, shift_mlp_y, scale_mlp_y, gate_mlp_y = self.adaLN_modulation_txt(c).chunk(6, dim=-1)
 
@@ -252,7 +262,7 @@ class MMDiTBlockT2I(nn.Module):
             attn_x, attn_y = self.attn(x_norm, y_norm, pos_img, pos_txt, attn_mask, image_adapter=image_adapter)
         else:
             c_norm = apply_adaln(self.norm_y1(concept), shift_msa_y, scale_msa_y)
-            attn_x, attn_y, attn_c = self.attn(
+            attn_x, attn_y, attn_c, raw_x, raw_c = self.attn(
                 x_norm, y_norm, pos_img, pos_txt, attn_mask, concept=c_norm, pos_concept=pos_concept,
                 concept_adapter=concept_adapter, image_adapter=image_adapter,
             )
@@ -267,27 +277,34 @@ class MMDiTBlockT2I(nn.Module):
 
         concept = concept + gate_msa_y * attn_c
         concept = concept + gate_mlp_y * self.mlp_y(apply_adaln(self.norm_y2(concept), shift_mlp_y, scale_mlp_y))
-        return x, y, concept, attn_x, attn_c
+        return x, y, concept, attn_x, attn_c, raw_x, raw_c
 
-    def region_forward(self, r, x, y, c, pos_img, pos_txt=None, attn_mask=None, bias=None, pos_region=None):
+    def region_forward(self, r, x, y, c, pos_img, pos_txt=None, attn_mask=None, bias=None, pos_region=None,
+                       return_attn=None):
         """One block for SAN-style region tokens r (B, Q, C): the image-stream
         update (adaLN, attention, gated residual, MLP) with this block's frozen
         weights, where the attention is MMDiTJointAttention.region_attention.
         x / y: this block's *input* image / prompt tokens. The image and prompt
         streams are not changed (they never attend to the region tokens), so
-        they can come from a cache of the main pass. Returns the new r."""
+        they can come from a cache of the main pass. Returns the new r, or with
+        return_attn "pre_proj" / "post_proj" (r, the region tokens' attention
+        output of this block before / after proj_x)."""
+        if return_attn not in (None, "pre_proj", "post_proj"):
+            raise ValueError(f"return_attn must be None, 'pre_proj' or 'post_proj', got {return_attn!r}")
         shift_msa_x, scale_msa_x, gate_msa_x, shift_mlp_x, scale_mlp_x, gate_mlp_x = self.adaLN_modulation_img(c).chunk(6, dim=-1)
         with torch.no_grad():
             shift_msa_y, scale_msa_y = self.adaLN_modulation_txt(c).chunk(6, dim=-1)[:2]
             x_norm = apply_adaln(self.norm_x1(x), shift_msa_x, scale_msa_x)
             y_norm = apply_adaln(self.norm_y1(y), shift_msa_y, scale_msa_y)
         r_norm = apply_adaln(self.norm_x1(r), shift_msa_x, scale_msa_x)
-        attn_r = self.attn.region_attention(
-            r_norm, x_norm, y_norm, pos_img, pos_txt, attn_mask, bias, pos_region=pos_region
+        attn_r, raw_r = self.attn.region_attention(
+            r_norm, x_norm, y_norm, pos_img, pos_txt, attn_mask, bias, pos_region=pos_region, return_raw=True
         )
         r = r + gate_msa_x * attn_r
         r = r + gate_mlp_x * self.mlp_x(apply_adaln(self.norm_x2(r), shift_mlp_x, scale_mlp_x))
-        return r
+        if return_attn is None:
+            return r
+        return r, (raw_r if return_attn == "pre_proj" else attn_r)
 
 class PixDiT_T2I(nn.Module):
     def __init__(
@@ -476,6 +493,7 @@ class PixDiT_T2I(nn.Module):
         input_layers = []
         tap_layers = None
         concept_layers = None
+        concept_depth = 0
         c_emb = pos_c = None
         if segment_data is not None and segment_data.get("concepts") is not None:
             # ConceptAttention: segment_data["concepts"] is (K, txt_embed_dim), one
@@ -486,16 +504,34 @@ class PixDiT_T2I(nn.Module):
             # Optional: segment_data["concept_adapter"] (trainable low-rank update of
             # the concept path) and segment_data["concept_cosine"] (cosine instead
             # of dot-product similarity).
+            # Attention-output features instead of (or next to) scores: for every
+            # block k in segment_data["concept_feature_layers"], the concepts'
+            # attention outputs (B, K, hidden) are returned in
+            # segment_data["concept_features"][k], and for every block k in
+            # segment_data["image_attn_layers"] the image tokens' attention outputs
+            # (B, Hs*Ws, hidden) in segment_data["image_attn_features"][k], both
+            # before ("pre_proj", default) or after ("post_proj") the output
+            # projections, per segment_data["attn_space"].
             concept_layers = sorted(set(int(k) for k in segment_data.get("concept_layers") or []))
-            if not concept_layers or not 1 <= concept_layers[0] <= concept_layers[-1] <= num_blocks:
+            cfeat_layers = sorted(set(int(k) for k in segment_data.get("concept_feature_layers") or []))
+            iattn_layers = sorted(set(int(k) for k in segment_data.get("image_attn_layers") or []))
+            attn_space = segment_data.get("attn_space", "pre_proj")
+            if attn_space not in ("pre_proj", "post_proj"):
+                raise ValueError(f"attn_space must be 'pre_proj' or 'post_proj', got {attn_space!r}")
+            run_layers = concept_layers + cfeat_layers + iattn_layers
+            if not run_layers or not 1 <= min(run_layers) <= max(run_layers) <= num_blocks:
                 raise ValueError(
-                    f"concept_layers {concept_layers} must be non-empty and lie in 1..{num_blocks} "
+                    f"concept_layers {concept_layers} / concept_feature_layers {cfeat_layers} / "
+                    f"image_attn_layers {iattn_layers}: at least one, all in 1..{num_blocks} "
                     f"(local_config.layer_count={local_config.layer_count}, patch_depth={self.patch_depth})"
                 )
+            concept_depth = max(run_layers)
             c_emb, pos_c = self.embed_concepts(
                 segment_data["concepts"], B, Ltxt, x, segment_data.get("concept_position", 0)
             )
             concept_scores = {}
+            concept_features = {}
+            image_attn_features = {}
             concept_adapter = segment_data.get("concept_adapter")
             concept_cosine = bool(segment_data.get("concept_cosine", False))
         # Optional low-rank update of the image stream (concept-scoring pass only).
@@ -532,7 +568,7 @@ class PixDiT_T2I(nn.Module):
                 # Blocks deeper than the last tapped layer are not needed.
                 num_blocks = tap_layers[-1] if tap_layers else 0
                 if concept_layers is not None:
-                    num_blocks = max(num_blocks, concept_layers[-1])
+                    num_blocks = max(num_blocks, concept_depth)
                 features = {}
             patch_features = []
             # Region tokens (SAN-style): segment_data["block_input_layers"] lists
@@ -576,8 +612,8 @@ class PixDiT_T2I(nn.Module):
             for i in range(num_blocks):
                 if (i + 1) in input_layers:
                     block_inputs[i + 1] = (s, y_emb)
-                if c_emb is not None and i < concept_layers[-1]:
-                    s, y_emb, c_emb, attn_x, attn_c = run_block(
+                if c_emb is not None and i < concept_depth:
+                    s, y_emb, c_emb, attn_x, attn_c, raw_x, raw_c = run_block(
                         i, s, y_emb, condition, pos, pos_txt, attn_mask_joint,
                         concept=c_emb, pos_concept=pos_c, concept_adapter=concept_adapter,
                         image_adapter=image_adapter,
@@ -590,6 +626,11 @@ class PixDiT_T2I(nn.Module):
                                 ox = F.normalize(ox, dim=-1)
                                 oc = F.normalize(oc, dim=-1)
                             concept_scores[i + 1] = torch.einsum("bld,bkd->blk", ox, oc)
+                    pre = attn_space == "pre_proj"
+                    if (i + 1) in cfeat_layers:
+                        concept_features[i + 1] = raw_c if pre else attn_c
+                    if (i + 1) in iattn_layers:
+                        image_attn_features[i + 1] = raw_x if pre else attn_x
                 else:
                     s, y_emb = run_block(
                         i, s, y_emb, condition, pos, pos_txt, attn_mask_joint, image_adapter=image_adapter
@@ -613,16 +654,23 @@ class PixDiT_T2I(nn.Module):
                 segment_data["patch_features"] = torch.stack(patch_features, dim=1)
             if concept_layers is not None:
                 segment_data["concept_scores"] = concept_scores
+                if cfeat_layers:
+                    segment_data["concept_features"] = concept_features
+                if iattn_layers:
+                    segment_data["image_attn_features"] = image_attn_features
             if input_layers:
                 segment_data["block_inputs"] = block_inputs
         return x
 
-    def region_forward(self, block, r, block_input, ctx, bias=None, pos_region=None):
+    def region_forward(self, block, r, block_input, ctx, bias=None, pos_region=None, return_attn=None):
         """Region tokens r (B, Q, C) through 1-based patch block `block`, given
-        that block's cached input (s, y) and the block_ctx of the same pass."""
+        that block's cached input (s, y) and the block_ctx of the same pass.
+        return_attn "pre_proj" / "post_proj": also return their attention output
+        (see MMDiTBlockT2I.region_forward)."""
         x, y = block_input
         return self.patch_blocks[block - 1].region_forward(
-            r, x, y, ctx["c"], ctx["pos"], ctx["pos_txt"], ctx["attn_mask"], bias, pos_region=pos_region
+            r, x, y, ctx["c"], ctx["pos"], ctx["pos_txt"], ctx["attn_mask"], bias, pos_region=pos_region,
+            return_attn=return_attn,
         )
 
     def region_rope(self, weights, hw):

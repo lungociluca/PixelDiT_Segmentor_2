@@ -212,7 +212,8 @@ def text_standardization(concepts: torch.Tensor, rel_floor: float = 0.01) -> Tup
         raise ValueError("text_standardization needs at least 2 text vectors.")
     mean = c.mean(0)
     std = c.std(0, unbiased=False)
-    return mean, std.clamp(min=rel_floor * std.median().clamp(min=1e-12).item())
+    # Tensor floor (no .item()): also called per image, without a host sync.
+    return mean, torch.maximum(std, rel_floor * std.median().clamp(min=1e-12))
 
 
 def load_vocabulary(path: str) -> List[str]:
@@ -408,6 +409,12 @@ class MaskEmbedHead(nn.Module):
         trainable, but the cosine similarities between projected names are pulled
         towards those of the frozen (standardised) names, over the anchor
         vocabulary, so the projection cannot reshape the text space freely.
+
+    The class-name vectors are either the frozen text-encoder vectors (fixed for
+    the whole run), or (MASK_HEAD.SPACE "attention") the concept tokens' attention
+    outputs inside PixelDiT, which depend on the image. For the latter,
+    text_stats "per_call" standardises "frozen" text vectors with the mean / std
+    over the vocabulary of each call (one image) instead of fixed statistics.
     """
 
     def __init__(
@@ -423,6 +430,7 @@ class MaskEmbedHead(nn.Module):
         text_mean: torch.Tensor = None,
         text_std: torch.Tensor = None,
         anchor_concepts: torch.Tensor = None,
+        text_stats: str = "fixed",
     ):
         """text_mean / text_std: (text_dim,) fixed standardisation of the text
         vectors (required for "frozen"; also the reference space of the anchor
@@ -435,8 +443,11 @@ class MaskEmbedHead(nn.Module):
             raise ValueError(
                 f"MODEL.CONCEPT.MASK_HEAD.TEXT_PROJ must be 'linear', 'mlp' or 'frozen', got {text_proj!r}"
             )
-        if text_proj == "frozen" and (text_mean is None or text_std is None):
+        if text_stats not in ("fixed", "per_call"):
+            raise ValueError(f"MaskEmbedHead: text_stats must be 'fixed' or 'per_call', got {text_stats!r}")
+        if text_proj == "frozen" and text_stats == "fixed" and (text_mean is None or text_std is None):
             raise ValueError("MaskEmbedHead: text_proj 'frozen' needs text_mean and text_std.")
+        self.text_stats = text_stats
         if text_proj == "frozen":
             embed_dim = text_dim  # the masks are embedded straight into the text space
         self.layer_norms = nn.ModuleList(nn.LayerNorm(feat_dim) for _ in range(num_layers))
@@ -497,8 +508,13 @@ class MaskEmbedHead(nn.Module):
 
     def reference_text(self, concepts: torch.Tensor) -> torch.Tensor:
         """(N, text_dim) concept vectors -> (N, text_dim) unit-norm vectors in the
-        frozen text space (fixed standardisation, nothing trained)."""
-        return F.normalize((concepts.float() - self.text_mean) / self.text_std, dim=-1)
+        frozen text space (fixed standardisation, or with text_stats "per_call"
+        the statistics of these N vectors; nothing trained)."""
+        c = concepts.float()
+        if self.text_stats == "per_call":
+            mean, std = text_standardization(c) if c.shape[0] >= 2 else (c.mean(0), torch.ones_like(c[0]))
+            return F.normalize((c - mean) / std, dim=-1)
+        return F.normalize((c - self.text_mean) / self.text_std, dim=-1)
 
     def text_embeddings(self, concepts: torch.Tensor) -> torch.Tensor:
         """(N, text_dim) concept vectors -> (N, embed_dim) unit-norm embeddings."""
