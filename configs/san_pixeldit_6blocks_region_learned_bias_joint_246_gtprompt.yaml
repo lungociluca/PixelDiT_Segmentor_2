@@ -1,0 +1,33 @@
+# PixelDiT conditioned on the classes present in the image, frozen text side.
+#
+# As san_pixeldit_6blocks_region_learned_bias_joint_246.yaml, plus:
+#   MASK_HEAD.TEXT_PROJ "frozen": no trainable text projection; class names stay in
+#     the text encoder's (standardised) space and the image MLP maps masks into it.
+#   PIXELDIT.PROMPT.MODE "gt_classes": instead of the generic default prompt, every
+#     PixelDiT pass of an image is conditioned on one prompt listing its GT classes,
+#     in place of the default prompt's user prompt, after its instruction:
+#       "<instruction> User Prompt: A picture with person, grass, sky, tree."
+#     Training: the classes of the crop. Evaluation: the classes of the GT map, so
+#     the evaluation numbers are an oracle-prompt upper bound, not open vocabulary.
+#     The frozen text encoder (gemma-2-2b, ~5 GB in bf16) is kept on the GPU and
+#     encodes the prompts of every batch; it is not saved in checkpoints.
+#     Set MODEL.PIXELDIT.PROMPT.ENCODER_DEVICE cpu if that does not fit.
+#
+# train:
+#   python train_net.py --config-file configs/san_pixeldit_6blocks_region_learned_bias_joint_246_gtprompt.yaml --num-gpus 1 OUTPUT_DIR output_6blocks_region_learned_joint_246_gtprompt
+# baseline (same model, generic prompt):
+#   ... MODEL.PIXELDIT.PROMPT.MODE default OUTPUT_DIR output_6blocks_region_learned_joint_246_frozentext
+# ablations: MODEL.PIXELDIT.PROMPT.ORDER random (shuffled in training) /
+#   MODEL.PIXELDIT.PROMPT.INSTRUCTION_CONTEXT False (class list alone)
+_BASE_: san_pixeldit_6blocks_region_learned_bias_joint_246.yaml
+MODEL:
+  PIXELDIT:
+    PROMPT:
+      MODE: "gt_classes"
+      TEMPLATE: "A picture with {classes}."
+      SEPARATOR: ", "
+      INSTRUCTION_CONTEXT: True
+      ORDER: "area"
+  CONCEPT:
+    MASK_HEAD:
+      TEXT_PROJ: "frozen"

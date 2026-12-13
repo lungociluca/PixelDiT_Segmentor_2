@@ -20,10 +20,14 @@ from .concept_classifier import (
     ConceptLoRA,
     ConceptMaskClassifier,
     MaskEmbedHead,
+    PROMPT_ORDERS,
+    class_list_prompt,
     encode_concepts,
     ensemble_probs,
     instruction_prefix,
     load_vocabulary,
+    order_present_classes,
+    prompt_class_name,
     reduce_synonyms,
     text_standardization,
 )
@@ -233,6 +237,12 @@ class SAN(nn.Module):
         image_lora_alpha: float = 16.0,
         image_lora_grad_checkpoint: bool = True,
         oracle_mask_stats: bool = True,
+        prompt_mode: str = "default",
+        prompt_template: str = "A picture with {classes}.",
+        prompt_separator: str = ", ",
+        prompt_instruction_context: bool = True,
+        prompt_order: str = "area",
+        prompt_encoder_device: str = "",
     ):
         super().__init__()
         self.size_divisibility = 16
@@ -415,7 +425,22 @@ class SAN(nn.Module):
                 f"{self.mask_head_layers} go deeper than the {num_blocks} PixelDiT patch blocks."
             )
 
-        # The diffusion model is always conditioned on the dataset-agnostic default prompt.
+        # Prompt PixelDiT is conditioned on (MODEL.PIXELDIT.PROMPT): the
+        # dataset-agnostic default prompt, or per image the GT classes present.
+        if prompt_mode not in ("default", "gt_classes"):
+            raise ValueError(f"MODEL.PIXELDIT.PROMPT.MODE must be 'default' or 'gt_classes', got {prompt_mode!r}")
+        if prompt_order not in PROMPT_ORDERS:
+            raise ValueError(f"MODEL.PIXELDIT.PROMPT.ORDER must be one of {PROMPT_ORDERS}, got {prompt_order!r}")
+        if "{classes}" not in prompt_template:
+            raise ValueError(f"MODEL.PIXELDIT.PROMPT.TEMPLATE must contain '{{classes}}', got {prompt_template!r}")
+        self.prompt_mode = prompt_mode
+        self.prompt_template = prompt_template
+        self.prompt_separator = prompt_separator
+        self.prompt_order = prompt_order
+        self.prompt_context = instruction_prefix(local_config.default_prompt) if prompt_instruction_context else ""
+        self._prompt_truncation_warned = False
+
+        # Default condition (MODE "default", and images without any labelled class).
         default_emb, default_mask, default_tokens = self.embed_condition([local_config.default_prompt])
         self.default_emb = default_emb.to(torch.float32)      # (1, 1, 300, D)
         self.default_emb_mask = default_mask                  # (1, 300)
@@ -426,6 +451,11 @@ class SAN(nn.Module):
         self.class_labels = {}   # dataset_name -> List[str]
         for name in dict.fromkeys(list(train_dataset_names) + list(test_dataset_names)):
             self.class_labels[name] = get_dataset_labels(name)
+        # dataset_name -> the name of every class in the class-list prompt.
+        self.prompt_names = {
+            name: [prompt_class_name(l, clean=concept_clean_names) for l in labels]
+            for name, labels in self.class_labels.items()
+        }
 
         # One concept vector per class name, per dataset (needs the text encoder,
         # so computed before it is dropped). dataset_name -> (K, txt_embed_dim).
@@ -518,8 +548,25 @@ class SAN(nn.Module):
                 remap[keep] = torch.arange(keep.numel(), device=local_config.device)
                 self.concept_train_vocab[name] = (keep, remap)
 
-        del self.tokenizer
-        del self.text_encoder
+        if prompt_mode == "gt_classes":
+            # The prompts change per image, so the (frozen) text encoder is kept. It
+            # is stored outside the module tree: not in state_dict / checkpoints, not
+            # moved by .to(), not wrapped by DDP, never seen by the optimizer.
+            tokenizer, text_encoder = self.tokenizer, self.text_encoder
+            del self.tokenizer
+            del self.text_encoder
+            text_encoder.requires_grad_(False).eval()
+            enc_device = torch.device(prompt_encoder_device or local_config.device)
+            object.__setattr__(self, "_prompt_tokenizer", tokenizer)
+            object.__setattr__(self, "_prompt_encoder", text_encoder.to(enc_device))
+            get_root_logger().info(
+                f"PixelDiT prompt: GT classes per image, template {prompt_template!r}, order "
+                f"{prompt_order}, instruction context {prompt_instruction_context}, "
+                f"frozen text encoder on {enc_device}"
+            )
+        else:
+            del self.tokenizer
+            del self.text_encoder
 
         # amp_dtype: autocast dtype of the trainable side adapter (None = fp32).
         # backbone_dtype: dtype the frozen PixelDiT is stored and run in. The two
@@ -712,6 +759,12 @@ class SAN(nn.Module):
             "image_lora_alpha": cfg.MODEL.CONCEPT.IMAGE_LORA.ALPHA,
             "image_lora_grad_checkpoint": cfg.MODEL.CONCEPT.IMAGE_LORA.GRAD_CHECKPOINT,
             "oracle_mask_stats": cfg.MODEL.SAN.ORACLE_CLASSES.MASK_STATS,
+            "prompt_mode": cfg.MODEL.PIXELDIT.PROMPT.MODE,
+            "prompt_template": cfg.MODEL.PIXELDIT.PROMPT.TEMPLATE,
+            "prompt_separator": cfg.MODEL.PIXELDIT.PROMPT.SEPARATOR,
+            "prompt_instruction_context": cfg.MODEL.PIXELDIT.PROMPT.INSTRUCTION_CONTEXT,
+            "prompt_order": cfg.MODEL.PIXELDIT.PROMPT.ORDER,
+            "prompt_encoder_device": cfg.MODEL.PIXELDIT.PROMPT.ENCODER_DEVICE,
         }
     
     def embed_condition(self, prompts, with_chi_window=False):
@@ -727,15 +780,103 @@ class SAN(nn.Module):
         tokens_count = caption_token.attention_mask.sum(dim=-1)
         emb_masks = caption_token.attention_mask[:, select_index]
         return caption_embs, emb_masks, tokens_count
-    
-    def run_diffusion_model(self, image, segment_data, timestep=None):
+
+    @torch.no_grad()
+    def _encode_prompts(self, prompts):
+        """Prompts -> (B, 1, 300, D) fp32 text-encoder states, (B, 300) attention mask
+        and (B,) token counts, on the model's device, with the kept frozen text
+        encoder (PROMPT.MODE gt_classes). Same tokenisation as embed_condition
+        (right padding to 300, truncated): one batched call, which equals per-prompt
+        calls since the encoder is causal and the padding is on the right."""
+        enc = self._prompt_encoder
+        enc_device = next(enc.parameters()).device
+        tokens = self._prompt_tokenizer(
+            prompts, max_length=300, padding="max_length", truncation=True, return_tensors="pt"
+        ).to(enc_device)
+        # No autocast: the encoder runs in its own dtype (bf16), never float16.
+        with torch.autocast(enc_device.type, enabled=False):
+            embs = enc(tokens.input_ids, tokens.attention_mask)[0]
+        count = tokens.attention_mask.sum(dim=-1)
+        if not self._prompt_truncation_warned and bool((count >= 300).any()):
+            self._prompt_truncation_warned = True
+            get_root_logger().warning(
+                "PixelDiT prompt truncated to 300 tokens (the class list does not fit after the "
+                "instruction); classes at the end are dropped. Shown once."
+            )
+        dev = local_config.device
+        return embs.float()[:, None].to(dev), tokens.attention_mask.to(dev), count.to(dev)
+
+    def _image_class_ids(self, x, image_size, dataset_name):
+        """(classes, areas) of the labelled classes present in one input: from its
+        training instances (the classes of the crop), else from its GT map."""
+        if "instances" in x:
+            inst = x["instances"]
+            classes = inst.gt_classes
+            masks = inst.gt_masks
+            masks = masks.tensor if hasattr(masks, "tensor") else masks
+            return classes, masks.flatten(1).sum(-1)
+        if "sem_seg" not in x:
+            raise KeyError(
+                "MODEL.PIXELDIT.PROMPT.MODE 'gt_classes' needs the ground truth of every image "
+                "('instances' or 'sem_seg' in the inputs) to build its prompt."
+            )
+        gt = self._gt_sem_seg(x, image_size)
+        num_classes = len(self.class_labels[dataset_name])
+        valid = (gt != self._ignore_label(dataset_name)) & (gt >= 0) & (gt < num_classes)
+        areas = torch.bincount(gt[valid].flatten(), minlength=num_classes)
+        classes = (areas > 0).nonzero().squeeze(1)
+        return classes, areas[classes]
+
+    def class_prompts(self, batched_inputs, images, dataset_name):
+        """One prompt per image naming its GT classes (PROMPT.MODE gt_classes). In
+        training, LORA.HOLDOUT_CLASSES are left out so their names are never seen.
+        An image without any labelled class gets None (the default prompt)."""
+        remap = self.concept_train_vocab.get(dataset_name, (None, None))[1] if self.training else None
+        order = self.prompt_order if (self.training or self.prompt_order != "random") else "area"
+        names = self.prompt_names[dataset_name]
+        prompts = []
+        for x, image_size in zip(batched_inputs, images.image_sizes):
+            classes, areas = self._image_class_ids(x, image_size, dataset_name)
+            classes = classes.to(local_config.device).long()
+            if remap is not None and classes.numel() > 0:
+                kept = remap[classes] >= 0
+                classes, areas = classes[kept], areas.to(kept.device)[kept]
+            ids = order_present_classes(classes, areas, order)
+            prompts.append(
+                class_list_prompt(
+                    [names[c] for c in ids], self.prompt_template, self.prompt_separator, self.prompt_context
+                ) if ids else None
+            )
+        return prompts
+
+    def prompt_condition(self, batched_inputs, images, dataset_name):
+        """The PixelDiT condition of a batch: None (default prompt, PROMPT.MODE
+        default) or {"emb": (B, 1, 300, D), "mask": (B, 300), "tokens_count": (B,),
+        "prompts": [str]} with one class-list prompt per image."""
+        if self.prompt_mode == "default":
+            return None
+        prompts = self.class_prompts(batched_inputs, images, dataset_name)
+        default = local_config.default_prompt
+        texts = [p if p is not None else default for p in prompts]
+        emb, mask, count = self._encode_prompts(texts)
+        return {"emb": emb, "mask": mask, "tokens_count": count, "prompts": texts}
+
+    def run_diffusion_model(self, image, segment_data, timestep=None, cond=None):
         """One forward pass of the frozen PixelDiT on `image` at flow time `timestep`
-        (default local_config.timestep, for the clean image), conditioned on the
-        default prompt. `image` must already carry the noise of that timestep. Fills
-        segment_data["hw"] and segment_data["features"] (see PixDiT_T2I.forward)."""
-        emb = self.default_emb
-        emb_mask = self.default_emb_mask
-        tokens_count = self.default_tokens_count
+        (default local_config.timestep, for the clean image), conditioned on `cond`
+        (prompt_condition; None = the default prompt). `image` must already carry the
+        noise of that timestep. Fills segment_data["hw"] and segment_data["features"]
+        (see PixDiT_T2I.forward)."""
+        if cond is None:
+            emb = self.default_emb
+            emb_mask = self.default_emb_mask
+            tokens_count = self.default_tokens_count
+        else:
+            emb, emb_mask, tokens_count = cond["emb"], cond["mask"], cond["tokens_count"]
+            if emb.shape[0] != image.shape[0]:
+                raise ValueError(
+                    f"PixelDiT condition has {emb.shape[0]} prompts for a batch of {image.shape[0]} images."
+                )
         model_kwargs = dict(data_info={"img_hw": image.shape[-2], "aspect_ratio": 1}, mask=emb_mask)
         segment_data["tokens_count"] = tokens_count
 
@@ -755,7 +896,7 @@ class SAN(nn.Module):
             timestep=timestep,
         )
 
-    def _run_backbone(self, image_tensor, segment_data, timestep=None, grad=False):
+    def _run_backbone(self, image_tensor, segment_data, timestep=None, grad=False, cond=None):
         # The backbone is frozen and nothing before it is trained, so no autograd
         # graph is needed through it, even during training. The exception is
         # grad=True, for training the concept adapter: the graph then only covers
@@ -769,7 +910,7 @@ class SAN(nn.Module):
             dtype=self.backbone_dtype if half_backbone else None,
             enabled=half_backbone,
         ):
-            self.run_diffusion_model(image_tensor, segment_data, timestep)
+            self.run_diffusion_model(image_tensor, segment_data, timestep, cond=cond)
 
     def _concept_variants(self, dataset_name, keep=None):
         """Indices of the concepts to run (None = all) and the class index of each
@@ -821,14 +962,15 @@ class SAN(nn.Module):
         )
         return (1.0 - t) * image_tensor + t * noise
 
-    def concept_pass(self, image_tensor, dataset_name, train=False, keep=None):
+    def concept_pass(self, image_tensor, dataset_name, train=False, keep=None, cond=None):
         """Backbone pass that only scores the class concepts, on the image noised
         to MODEL.CONCEPT.TIMESTEP: x_t = (1 - t) * image + t * noise (the flow the
         model was trained on). Returns {"scores": {layer: (B, h*w, C)}, "hw": (h, w)}.
 
         train: fresh noise instead of the fixed evaluation noise, and gradients
                flow into the concept adapter.
-        keep:  indices of the classes to use (default: the whole vocabulary)."""
+        keep:  indices of the classes to use (default: the whole vocabulary).
+        cond:  PixelDiT condition (prompt_condition; None = default prompt)."""
         t = self.concept_timestep
         x = self._noised(image_tensor, train)
         segment_data = self._mask_head_taps()
@@ -843,7 +985,7 @@ class SAN(nn.Module):
         # Gradients through the backbone only reach an adapter; without one (mask
         # head only) the backbone pass needs no graph.
         grad = train and (self.concept_adapter is not None or self.image_adapter is not None)
-        self._run_backbone(x, segment_data, timestep=t if t > 0 else None, grad=grad)
+        self._run_backbone(x, segment_data, timestep=t if t > 0 else None, grad=grad, cond=cond)
         scores = None
         if "concept_scores" in segment_data:
             scores = self._reduce_concept_scores(segment_data["concept_scores"], dataset_name, keep)
@@ -993,7 +1135,7 @@ class SAN(nn.Module):
             for k, v in scores.items()
         }
 
-    def concept_train_forward(self, batched_inputs, images, dataset_name):
+    def concept_train_forward(self, batched_inputs, images, dataset_name, cond=None):
         """Training step of the concept classifier (MODEL.CONCEPT.LORA.ENABLED):
         every ground-truth segment is classified by pooling the concept scores
         over its mask; cross-entropy over the (non held-out) class names."""
@@ -1001,7 +1143,7 @@ class SAN(nn.Module):
         with torch.autocast(
             "cuda", dtype=self.amp_dtype or torch.float32, enabled=self.amp_dtype is not None
         ):
-            concept_out = self.concept_pass(images.tensor, dataset_name, train=True, keep=keep)
+            concept_out = self.concept_pass(images.tensor, dataset_name, train=True, keep=keep, cond=cond)
         h, w = concept_out["hw"]
         H_pad, W_pad = images.tensor.shape[-2:]
         with torch.autocast(images.tensor.device.type, enabled=False):
@@ -1069,17 +1211,17 @@ class SAN(nn.Module):
             return {}
         return {"loss_mask_head_text_anchor": self.mask_head_text_anchor_weight * loss}
 
-    def call_model(self, image_tensor, dataset_name):
+    def call_model(self, image_tensor, dataset_name, cond=None):
         # Autocast here too (not only in the training loop) because evaluation runs
         # without it, and the frozen weights may be in half precision. Inside the
         # trainer's autocast with the same dtype this is a no-op.
         with torch.autocast(
             "cuda", dtype=self.amp_dtype or torch.float32, enabled=self.amp_dtype is not None
         ):
-            mask_logits, mask_preds, concept_out = self._call_model(image_tensor, dataset_name)
+            mask_logits, mask_preds, concept_out = self._call_model(image_tensor, dataset_name, cond)
         return [x.float() for x in mask_logits], [x.float() for x in mask_preds], concept_out
 
-    def _call_model(self, image_tensor, dataset_name):
+    def _call_model(self, image_tensor, dataset_name, cond=None):
         """Run the frozen backbone and the side adapter.
 
         Returns two lists with one entry per deep-supervision block of the side
@@ -1093,7 +1235,7 @@ class SAN(nn.Module):
           "hw":     (h, w) PixelDiT patch grid
         """
         if self.shared_pass:
-            return self._call_model_shared(image_tensor, dataset_name)
+            return self._call_model_shared(image_tensor, dataset_name, cond)
         segment_data = {"feature_layers": self.feature_layers}
         use_concepts = self.concept_enabled and not self.training
         # Concepts share this (clean image) pass only when no noise is requested;
@@ -1106,7 +1248,7 @@ class SAN(nn.Module):
         )
         if share_pass:
             segment_data.update(self._concept_inputs(dataset_name))
-        self._run_backbone(image_tensor, segment_data)
+        self._run_backbone(image_tensor, segment_data, cond=cond)
 
         for k, v in segment_data["features"].items():
             if not torch.isfinite(v).all():
@@ -1131,10 +1273,10 @@ class SAN(nn.Module):
                 "hw": (h, w),
             }
         elif use_concepts:
-            concept_out = self.concept_pass(image_tensor, dataset_name)
+            concept_out = self.concept_pass(image_tensor, dataset_name, cond=cond)
         return mask_logits, mask_preds, concept_out
 
-    def _call_model_shared(self, image_tensor, dataset_name):
+    def _call_model_shared(self, image_tensor, dataset_name, cond=None):
         """_call_model with MODEL.CONCEPT.SHARED_PASS: a single PixelDiT pass on the
         image noised to CONCEPT.TIMESTEP gives the side adapter its FEATURE_LAYERS
         and the mask head its MASK_HEAD.LAYERS, so masks and classes see the same
@@ -1143,7 +1285,8 @@ class SAN(nn.Module):
         t = self.concept_timestep
         segment_data = self._mask_head_taps(self.feature_layers)
         self._run_backbone(
-            self._noised(image_tensor, self.training), segment_data, timestep=t if t > 0 else None
+            self._noised(image_tensor, self.training), segment_data, timestep=t if t > 0 else None,
+            cond=cond,
         )
         feats = segment_data["features"]
         for k, v in feats.items():
@@ -1184,11 +1327,13 @@ class SAN(nn.Module):
         images_tensor = images.tensor
 
         dataset_name = self._dataset_name(batched_inputs)
+        # PixelDiT condition of this batch (None = the default prompt).
+        cond = self.prompt_condition(batched_inputs, images, dataset_name)
         if self.concept_gt_masks and not self.training:
-            return self.gt_mask_inference(batched_inputs, images, dataset_name)
+            return self.gt_mask_inference(batched_inputs, images, dataset_name, cond=cond)
         if self.cls_trainable and self.training and not self.concept_joint:
-            return self.concept_train_forward(batched_inputs, images, dataset_name)
-        mask_logits, mask_preds, concept_out = self.call_model(images_tensor, dataset_name)
+            return self.concept_train_forward(batched_inputs, images, dataset_name, cond=cond)
+        mask_logits, mask_preds, concept_out = self.call_model(images_tensor, dataset_name, cond=cond)
         if self.training:
             if "instances" in batched_inputs[0]:
                 gt_instances = [x["instances"].to(local_config.device) for x in batched_inputs]
@@ -1223,7 +1368,7 @@ class SAN(nn.Module):
             if self.concept_joint and targets is not None:
                 cls_losses = self.concept_joint_loss(
                     images_tensor, mask_preds[-1], gt_instances, self.criterion.last_indices, dataset_name,
-                    concept_out=concept_out if self.shared_pass else None,
+                    concept_out=concept_out if self.shared_pass else None, cond=cond,
                 )
                 for k, v in cls_losses.items():
                     # The text anchor already carries its own weight
@@ -1354,7 +1499,9 @@ class SAN(nn.Module):
                 out.append(ensemble_probs(concept_cls[i], hl, self.mask_head_alpha))
         return torch.stack(out)
 
-    def concept_joint_loss(self, images_tensor, mask_preds, gt_instances, indices, dataset_name, concept_out=None):
+    def concept_joint_loss(
+        self, images_tensor, mask_preds, gt_instances, indices, dataset_name, concept_out=None, cond=None
+    ):
         """Cross-entropy of the concept classifier on the predicted masks that the
         Hungarian matcher assigned to ground-truth segments (TRAIN_MODE "joint").
 
@@ -1369,7 +1516,7 @@ class SAN(nn.Module):
             with torch.autocast(
                 "cuda", dtype=self.amp_dtype or torch.float32, enabled=self.amp_dtype is not None
             ):
-                concept_out = self.concept_pass(images_tensor, dataset_name, train=True, keep=keep)
+                concept_out = self.concept_pass(images_tensor, dataset_name, train=True, keep=keep, cond=cond)
         h, w = concept_out["hw"]
         with torch.autocast(images_tensor.device.type, enabled=False):
             pixel_logits = None
@@ -1404,7 +1551,7 @@ class SAN(nn.Module):
             return self._classification_loss(logits, head_logits, targets)
 
     @torch.no_grad()
-    def gt_mask_inference(self, batched_inputs, images, dataset_name):
+    def gt_mask_inference(self, batched_inputs, images, dataset_name, cond=None):
         """Classify the ground-truth segments with concept attention
         (MODEL.CONCEPT.GT_MASKS). The side adapter is not run. Every GT class
         present in an image gives one mask; it is painted with the class
@@ -1412,7 +1559,7 @@ class SAN(nn.Module):
         with torch.autocast(
             "cuda", dtype=self.amp_dtype or torch.float32, enabled=self.amp_dtype is not None
         ):
-            concept_out = self.concept_pass(images.tensor, dataset_name)
+            concept_out = self.concept_pass(images.tensor, dataset_name, cond=cond)
         h, w = concept_out["hw"]
         H_pad, W_pad = images.tensor.shape[-2:]
         num_classes = len(self.class_labels[dataset_name])

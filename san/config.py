@@ -281,6 +281,29 @@ def add_san_config(cfg):
     #         trained in bf16; float16 lacks its range and can overflow to inf/NaN).
     # "float32": always float32.  "amp": always the autocast dtype, even float16.
     cfg.MODEL.PIXELDIT.PRECISION = "auto"
+    # Prompt PixelDiT is conditioned on (every PixelDiT pass: side adapter features,
+    # concept / mask-head pass, region tokens). The text encoder stays frozen.
+    cfg.MODEL.PIXELDIT.PROMPT = CN()
+    # "default":    one generic prompt for every image (t2i.config.default_prompt).
+    # "gt_classes": one prompt per image naming the ground-truth classes present in
+    #               it (training: the classes of the crop, LORA.HOLDOUT_CLASSES left
+    #               out; evaluation: the classes of the GT map, so this is an oracle
+    #               on the prompt). The text encoder is kept (frozen, not saved in
+    #               checkpoints) and encodes the prompts of every batch.
+    cfg.MODEL.PIXELDIT.PROMPT.MODE = "default"
+    # "gt_classes": {classes} = the class names joined by SEPARATOR. Names are the
+    # main name of each class, cleaned as MODEL.CONCEPT.CLEAN_NAMES does.
+    cfg.MODEL.PIXELDIT.PROMPT.TEMPLATE = "A picture with {classes}."
+    cfg.MODEL.PIXELDIT.PROMPT.SEPARATOR = ", "
+    # Put the class list in place of the user prompt of the default prompt, after
+    # its instruction ("complex human instruction"), as PixelDiT was trained.
+    cfg.MODEL.PIXELDIT.PROMPT.INSTRUCTION_CONTEXT = True
+    # Order of the classes in the prompt: "area" (largest first), "id" (dataset
+    # class id) or "random" (shuffled; training only, evaluation uses "area").
+    cfg.MODEL.PIXELDIT.PROMPT.ORDER = "area"
+    # Device of the kept text encoder ("" = the model's device). "cpu" saves ~5 GB
+    # of GPU memory (gemma-2-2b in bf16) but encodes far slower.
+    cfg.MODEL.PIXELDIT.PROMPT.ENCODER_DEVICE = ""
     # side adapter
     cfg.MODEL.SIDE_ADAPTER = CN()
     # "PixelDiTSideAdapterNetwork": masks + objectness, fused with PixelDiT features.

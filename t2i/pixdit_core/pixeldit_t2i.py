@@ -464,7 +464,10 @@ class PixDiT_T2I(nn.Module):
                 proj.bias.float() if proj.bias is not None else None,
             )
             y_emb = self.y_embedder.norm(y_emb)
-        y_emb = y_emb.to(x.dtype).view(1, Ltxt, self.hidden_size).expand((B, -1, -1))
+        # One prompt shared by the batch (1, L, D) or one per image (B, L, D).
+        if y_emb.shape[0] not in (1, B):
+            raise ValueError(f"text embedding batch {y_emb.shape[0]} is neither 1 nor the image batch {B}")
+        y_emb = y_emb.to(x.dtype).view(-1, Ltxt, self.hidden_size).expand((B, -1, -1))
         y_emb = y_emb + self.y_pos_embedding[:, :Ltxt, :].to(y_emb.dtype)
 
         condition = torch.nn.functional.silu(t_emb)

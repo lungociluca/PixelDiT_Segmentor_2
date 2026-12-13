@@ -74,6 +74,54 @@ def instruction_prefix(default_prompt: str) -> str:
     return default_prompt[:idx] + "User Prompt: "
 
 
+# ------------------------------------------------------------ class-list prompt
+# MODEL.PIXELDIT.PROMPT.MODE "gt_classes": PixelDiT is conditioned, per image, on
+# one prompt naming the classes present in it instead of the generic default prompt.
+PROMPT_ORDERS = ("area", "id", "random")
+
+
+def prompt_class_name(label: str, clean: bool = True) -> str:
+    """The name a class goes by in the class-list prompt: its main (first) name,
+    cleaned like the concept names ("chest of drawers, chest, bureau" -> "chest of
+    drawers", "sky-other-merged" -> "sky")."""
+    return class_name_variants(label, clean=clean, split=True)[0]
+
+
+def order_present_classes(classes: torch.Tensor, areas: torch.Tensor, order: str = "area",
+                          generator=None) -> List[int]:
+    """Class ids present in an image, in prompt order.
+
+    classes: (S,) distinct class ids; areas: (S,) their pixel counts.
+    "area": largest first (ties by class id); "id": by class id; "random": shuffled."""
+    if order not in PROMPT_ORDERS:
+        raise ValueError(f"prompt order must be one of {PROMPT_ORDERS}, got {order!r}")
+    classes = classes.detach().cpu().long()
+    if classes.numel() == 0:
+        return []
+    if order == "random":
+        idx = torch.randperm(classes.numel(), generator=generator)
+    else:
+        idx = torch.argsort(classes, stable=True)
+        if order == "area":
+            a = areas.detach().cpu().float()[idx]
+            idx = idx[torch.argsort(a, descending=True, stable=True)]
+    return classes[idx].tolist()
+
+
+def class_list_prompt(names: List[str], template: str = "A picture with {classes}.",
+                      separator: str = ", ", context: str = "") -> str:
+    """One prompt naming every class of the image: context + template with
+    {classes} = the names joined by `separator`. Names are not repeated."""
+    if "{classes}" not in template:
+        raise ValueError(f"prompt template must contain '{{classes}}', got {template!r}")
+    seen, uniq = set(), []
+    for n in names:
+        if n.lower() not in seen:
+            seen.add(n.lower())
+            uniq.append(n)
+    return context + template.replace("{classes}", separator.join(uniq))
+
+
 def _encode_in_template(tokenizer, text_encoder, name, template, pool, device):
     """Pooled hidden states of `name`'s own tokens inside `template` -> ((D,), start
     token index of the name, whether the name's tokens were located)."""
