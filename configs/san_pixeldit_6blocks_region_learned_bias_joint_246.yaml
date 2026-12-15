@@ -24,3 +24,5 @@ MODEL:
       BIAS: "mask+learned"
       BIAS_CLAMP: 20.0
       ROPE: "centroid"
+    MASK_HEAD:
+      TEXT_PROJ: "frozen"
