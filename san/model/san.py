@@ -247,6 +247,7 @@ class SAN(nn.Module):
         mask_head_layers: Optional[List[int]] = None,
         mask_head_embed_dim: int = 768,
         mask_head_hidden_dim: int = 1024,
+        mask_head_image_proj: str = "mlp",
         mask_head_text_proj: str = "linear",
         mask_head_text_anchor_weight: float = 0.0,
         mask_head_text_anchor_vocab: str = "",
@@ -695,6 +696,10 @@ class SAN(nn.Module):
                     text_mean=text_mean,
                     text_std=text_std,
                     anchor_concepts=anchor if self.mask_head_text_anchor_weight > 0 else None,
+                    image_proj=mask_head_image_proj,
+                )
+                get_root_logger().info(
+                    f"Mask head image side: {mask_head_image_proj}, embedding dim {self.mask_head.embed_dim}"
                 )
                 get_root_logger().info(
                     f"Mask head text side: {mask_head_text_encoder} -> {mask_head_text_proj}, "
@@ -796,6 +801,7 @@ class SAN(nn.Module):
             "mask_head_layers": list(cfg.MODEL.CONCEPT.MASK_HEAD.LAYERS),
             "mask_head_embed_dim": cfg.MODEL.CONCEPT.MASK_HEAD.EMBED_DIM,
             "mask_head_hidden_dim": cfg.MODEL.CONCEPT.MASK_HEAD.HIDDEN_DIM,
+            "mask_head_image_proj": cfg.MODEL.CONCEPT.MASK_HEAD.IMAGE_PROJ,
             "mask_head_text_proj": cfg.MODEL.CONCEPT.MASK_HEAD.TEXT_PROJ,
             "mask_head_text_anchor_weight": cfg.MODEL.CONCEPT.MASK_HEAD.TEXT_ANCHOR_WEIGHT,
             "mask_head_text_anchor_vocab": cfg.MODEL.CONCEPT.MASK_HEAD.TEXT_ANCHOR_VOCAB,

@@ -1,0 +1,33 @@
+# Talk2DINO text side, without any trainable vision-side projection.
+#
+# As san_pixeldit_6blocks_region_learned_bias_joint_246_talk2dino.yaml, but:
+#   * IMAGE_PROJ "none": the mask embedding is the region token after PixelDiT
+#     block 6 itself (1536-d, L2-normalised), with no LayerNorm and no image MLP,
+#     as Talk2DINO compares psi(text) with the frozen DINOv2 tokens. psi maps
+#     CLIP (512) -> 1536 -> 1536; it is the only trainable part of the classifier
+#     (plus the logit scale). The side adapter and its learned attention bias still
+#     train and shape the region token.
+#   * Prompt templates: Talk2DINO's evaluation set (sub_imagenet_template, 7
+#     prompts), CLIP embeddings averaged over the templates before psi, for
+#     training and evaluation alike.
+#
+# Precompute (own cache file: the templates differ from the first Talk2DINO run):
+#   python tools/precompute_text_embeddings.py --config-file configs/san_pixeldit_6blocks_region_learned_bias_joint_246_talk2dino_noimgproj.yaml
+# train:
+#   python train_net.py --config-file configs/san_pixeldit_6blocks_region_learned_bias_joint_246_talk2dino_noimgproj.yaml --num-gpus 1 OUTPUT_DIR output_6blocks_region_learned_joint_246_talk2dino_noimgproj
+# ablation:
+#   MODEL.CONCEPT.MASK_HEAD.IMAGE_PROJ norm   (LayerNorm without learned parameters on the token)
+_BASE_: san_pixeldit_6blocks_region_learned_bias_joint_246_talk2dino.yaml
+MODEL:
+  CONCEPT:
+    TEMPLATES:
+      - "itap of a {target}."
+      - "a bad photo of a {target}."
+      - "a origami {target}."
+      - "a photo of the large {target}."
+      - "a {target} in a video game."
+      - "art of the {target}."
+      - "a photo of the small {target}."
+    MASK_HEAD:
+      IMAGE_PROJ: "none"
+      TEXT_CACHE: "text_cache/clip_vitb16_classes_t2d_templates.pt"

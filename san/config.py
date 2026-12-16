@@ -187,6 +187,13 @@ def add_san_config(cfg):
     cfg.MODEL.CONCEPT.MASK_HEAD.LAYERS = [2, 3, 4]
     cfg.MODEL.CONCEPT.MASK_HEAD.EMBED_DIM = 768
     cfg.MODEL.CONCEPT.MASK_HEAD.HIDDEN_DIM = 1024
+    # Vision side of the mask head (what the mask's PixelDiT token becomes):
+    #   "mlp":  LayerNorm (learned affine) + image MLP into EMBED_DIM.
+    #   "none": nothing trainable, as in Talk2DINO: the token itself, L2-normalised;
+    #           EMBED_DIM is then the PixelDiT width (1536) and only the text side
+    #           (TEXT_PROJ) maps into it. HIDDEN_DIM / DROPOUT are unused.
+    #   "norm": as "none", after a LayerNorm without learned parameters.
+    cfg.MODEL.CONCEPT.MASK_HEAD.IMAGE_PROJ = "mlp"
     # Text side of the mask head:
     #   "linear" / "mlp": trainable projection of the class-name vectors (LayerNorm
     #       + Linear / MLP) into an EMBED_DIM space. Fitted on the training names

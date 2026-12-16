@@ -404,6 +404,15 @@ class MaskEmbedHead(nn.Module):
     al., arXiv:2411.19331), psi(t) = W_b tanh(W_a t + b_a) + b_b, applied to the
     raw (unnormalised) CLIP sentence embedding, no normalisation in front. Meant
     for MASK_HEAD.TEXT_ENCODER "clip"; the anchor loss works with it as well.
+
+    image_proj (the vision side, MASK_HEAD.IMAGE_PROJ):
+      - "mlp": per-layer LayerNorm (learned affine) + image MLP into embed_dim.
+      - "none": no trainable vision-side parameters, as in Talk2DINO: the
+        PixelDiT tokens themselves are the embeddings (only L2-normalised for
+        the cosine), so embed_dim = feat_dim and the text side maps into them.
+      - "norm": as "none", after a LayerNorm without learned parameters
+        (DINOv2's x_norm_patchtokens are LayerNorm outputs; the PixelDiT
+        residual stream is not normalised).
     """
 
     def __init__(
@@ -419,6 +428,7 @@ class MaskEmbedHead(nn.Module):
         text_mean: torch.Tensor = None,
         text_std: torch.Tensor = None,
         anchor_concepts: torch.Tensor = None,
+        image_proj: str = "mlp",
     ):
         """text_mean / text_std: (text_dim,) fixed standardisation of the text
         vectors (required for "frozen"; also the reference space of the anchor
@@ -434,16 +444,33 @@ class MaskEmbedHead(nn.Module):
             )
         if text_proj == "frozen" and (text_mean is None or text_std is None):
             raise ValueError("MaskEmbedHead: text_proj 'frozen' needs text_mean and text_std.")
+        if image_proj not in ("mlp", "none", "norm"):
+            raise ValueError(
+                f"MODEL.CONCEPT.MASK_HEAD.IMAGE_PROJ must be 'mlp', 'none' or 'norm', got {image_proj!r}"
+            )
+        if text_proj == "frozen" and image_proj != "mlp":
+            raise ValueError(
+                "MASK_HEAD.TEXT_PROJ 'frozen' and IMAGE_PROJ 'none'/'norm' leave no trainable map between "
+                "the text and image spaces (and their sizes differ). Use IMAGE_PROJ 'mlp' or a trainable TEXT_PROJ."
+            )
+        self.image_proj = image_proj
         if text_proj == "frozen":
             embed_dim = text_dim  # the masks are embedded straight into the text space
-        self.layer_norms = nn.ModuleList(nn.LayerNorm(feat_dim) for _ in range(num_layers))
+        if image_proj != "mlp":
+            embed_dim = feat_dim  # the text side maps straight into the PixelDiT token space
         self.layer_logits = nn.Parameter(torch.zeros(num_layers))
-        self.img_mlp = nn.Sequential(
-            nn.Linear(feat_dim, hidden_dim),
-            nn.GELU(),
-            nn.Dropout(dropout),
-            nn.Linear(hidden_dim, embed_dim),
-        )
+        self.layer_norms = None
+        self.img_mlp = None
+        if image_proj == "mlp":
+            self.layer_norms = nn.ModuleList(nn.LayerNorm(feat_dim) for _ in range(num_layers))
+            self.img_mlp = nn.Sequential(
+                nn.Linear(feat_dim, hidden_dim),
+                nn.GELU(),
+                nn.Dropout(dropout),
+                nn.Linear(hidden_dim, embed_dim),
+            )
+        self.num_layers = num_layers
+        self.embed_dim = embed_dim
         self.text_proj = None
         if text_proj == "talk2dino":
             # Talk2DINO's ProjectionLayer (act tanh, hidden_layer True): the hidden
@@ -480,7 +507,7 @@ class MaskEmbedHead(nn.Module):
         """features: {layer: (P, C)} of one image, weights: (Q, P) mask weights
         on the patch grid -> (Q, embed_dim) unit-norm mask embeddings."""
         layers = sorted(features)
-        assert len(layers) == len(self.layer_norms), (layers, len(self.layer_norms))
+        assert len(layers) == self.num_layers, (layers, self.num_layers)
         weights = weights.float()
         area = weights.sum(-1, keepdim=True).clamp(min=1e-6)
         # Pool first (cheap: Q x C instead of P x C), then normalise.
@@ -491,12 +518,19 @@ class MaskEmbedHead(nn.Module):
         image tokens, or SAN-style region-token states) -> (Q, embed_dim)
         unit-norm mask embeddings."""
         layers = sorted(tokens)
-        assert len(layers) == len(self.layer_norms), (layers, len(self.layer_norms))
+        assert len(layers) == self.num_layers, (layers, self.num_layers)
         w = self.layer_logits.softmax(0)
         pooled = 0
         for j, k in enumerate(layers):
-            pooled = pooled + w[j] * self.layer_norms[j](tokens[k].float())
-        return F.normalize(self.img_mlp(pooled), dim=-1)
+            t = tokens[k].float()
+            if self.image_proj == "mlp":
+                t = self.layer_norms[j](t)
+            elif self.image_proj == "norm":
+                t = F.layer_norm(t, t.shape[-1:])  # no learned scale / shift
+            pooled = pooled + w[j] * t
+        if self.img_mlp is not None:
+            pooled = self.img_mlp(pooled)
+        return F.normalize(pooled, dim=-1)
 
     def reference_text(self, concepts: torch.Tensor) -> torch.Tensor:
         """(N, text_dim) concept vectors -> (N, text_dim) unit-norm vectors in the

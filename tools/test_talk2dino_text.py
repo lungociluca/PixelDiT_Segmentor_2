@@ -97,6 +97,43 @@ def test_talk2dino_head():
     assert head2.text_anchor_loss() is not None
 
 
+def test_image_proj_none():
+    torch.manual_seed(0)
+    t = torch.randn(6, TEXT) * 5
+    vc = torch.tensor([0, 1, 1, 2, 3, 3])
+    tok = torch.randn(Q, FEAT) * 3 + 1
+    for mode in ("none", "norm"):
+        head = MaskEmbedHead(FEAT, TEXT, 1, embed_dim=EMBED, text_proj="talk2dino", image_proj=mode)
+        # Nothing trainable on the vision side; psi maps straight into the token space.
+        assert head.img_mlp is None and head.layer_norms is None
+        assert head.embed_dim == FEAT and head.text_proj[-1].out_features == FEAT
+        names = {n for n, _ in head.named_parameters()}
+        assert names == {"layer_logits", "logit_scale", "text_proj.0.weight", "text_proj.0.bias",
+                         "text_proj.2.weight", "text_proj.2.bias"}, names
+        img = head.token_embeddings({6: tok})
+        ref = tok if mode == "none" else torch.nn.functional.layer_norm(tok, (FEAT,))
+        assert torch.allclose(img, torch.nn.functional.normalize(ref, dim=-1), atol=1e-6), mode
+        logits = head.logits(None, None, t, vc, 4, tokens={6: tok})
+        exp = (img @ head.text_embeddings(t).T) * head.logit_scale.exp()
+        exp = torch.stack([exp[:, vc == k].max(-1).values for k in range(4)], -1)
+        assert torch.allclose(logits, exp, atol=1e-5), mode
+        torch.nn.functional.cross_entropy(logits, torch.tensor([0, 1, 2, 3, 0])).backward()
+        assert head.text_proj[0].weight.grad.abs().sum() > 0 and head.logit_scale.grad is not None
+        # Pooled-feature path gives the same as pooling then token_embeddings.
+        feats, w = {6: torch.randn(P, FEAT)}, torch.rand(Q, P)
+        pooled = {6: (w @ feats[6]) / w.sum(-1, keepdim=True)}
+        assert torch.allclose(head.mask_embeddings(feats, w), head.token_embeddings(pooled), atol=1e-5)
+    # Default unchanged ("mlp"): same modules as before, so old checkpoints load.
+    old = MaskEmbedHead(FEAT, TEXT, 1, embed_dim=EMBED, text_proj="talk2dino")
+    assert old.img_mlp is not None and len(old.layer_norms) == 1 and old.embed_dim == EMBED
+    for bad in (dict(image_proj="linear"), dict(text_proj="frozen", image_proj="none")):
+        try:
+            MaskEmbedHead(FEAT, TEXT, 1, text_mean=torch.zeros(TEXT), text_std=torch.ones(TEXT), **bad)
+            raise AssertionError(f"accepted {bad}")
+        except ValueError:
+            pass
+
+
 def test_class_cache():
     encode, _ = fake_encoder()
     settings = class_cache_settings("ViT-B-16", "openai", ["A picture of a {target}"], True, True)
@@ -158,6 +195,6 @@ def test_prompt_cache():
 
 
 if __name__ == "__main__":
-    for fn in (test_sentence_encoding, test_talk2dino_head, test_class_cache, test_prompt_cache):
+    for fn in (test_sentence_encoding, test_talk2dino_head, test_image_proj_none, test_class_cache, test_prompt_cache):
         fn()
         print(f"ok  {fn.__name__}")
