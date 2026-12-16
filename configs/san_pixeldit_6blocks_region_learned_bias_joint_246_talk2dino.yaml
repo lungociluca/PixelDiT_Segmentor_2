@@ -1,0 +1,41 @@
+# Talk2DINO text side on the region-token / learned-bias model.
+#
+# As san_pixeldit_6blocks_region_learned_bias_joint_246.yaml (masks from blocks 2, 4,
+# 6; one region token per mask through block 6 with mask + learned attention bias;
+# trainable LayerNorm + image MLP on the block-6 token), but the class names come
+# from the frozen CLIP ViT-B/16 text encoder instead of Gemma, as in Talk2DINO
+# (arXiv:2411.19331):
+#   text:  CLIP encode_text("A picture of a {class}") -> psi = Linear -> tanh -> Linear
+#          (Talk2DINO's projection, trainable, no per-class parameters) -> EMBED_DIM
+#   image: region token after PixelDiT block 6 -> LayerNorm -> image MLP -> EMBED_DIM
+#   logits = learned scale * cosine; cross-entropy over the training class prompts
+#   (Talk2DINO's InfoNCE with the class vocabulary as the negatives).
+# PixelDiT is conditioned on nothing (PIXELDIT.CONDITION "empty"): the empty prompt,
+# its unconditional input from caption dropout, instead of the generic default prompt.
+# CLIP and Gemma are not loaded: the class prompts and the empty PixelDiT prompt
+# are precomputed (run this once, and again after changing datasets / templates /
+# name cleaning):
+#   python tools/precompute_text_embeddings.py --config-file configs/san_pixeldit_6blocks_region_learned_bias_joint_246_talk2dino.yaml
+#
+# train:
+#   python train_net.py --config-file configs/san_pixeldit_6blocks_region_learned_bias_joint_246_talk2dino.yaml --num-gpus 1 OUTPUT_DIR output_6blocks_region_learned_joint_246_talk2dino
+# ablations:
+#   MODEL.CONCEPT.MASK_HEAD.TEXT_PROJ frozen     (no psi: masks mapped into standardised CLIP space)
+#   MODEL.CONCEPT.MASK_HEAD.TEXT_ANCHOR_WEIGHT 1.0  (keep psi close to CLIP's similarity structure)
+#   MODEL.PIXELDIT.CONDITION default MODEL.PIXELDIT.PROMPT_CACHE text_cache/pixeldit_default_prompt.pt
+#       (generic default prompt; precompute with the same overrides)
+_BASE_: san_pixeldit_6blocks_region_learned_bias_joint_246.yaml
+MODEL:
+  PIXELDIT:
+    CONDITION: "empty"       # unconditional PixelDiT (empty prompt)
+    PROMPT_CACHE: "text_cache/pixeldit_empty_prompt.pt"
+  CONCEPT:
+    TEMPLATE: "A picture of a {target}"
+    TEMPLATES: []            # one prompt per class name, no template ensemble
+    MASK_HEAD:
+      TEXT_ENCODER: "clip"
+      CLIP_MODEL: "ViT-B-16"
+      CLIP_PRETRAINED: "openai"
+      TEXT_CACHE: "text_cache/clip_vitb16_classes.pt"
+      TEXT_PROJ: "talk2dino"
+      EMBED_DIM: 768         # psi: 512 -> 768 -> 768 (Talk2DINO ViT-B sizes); image MLP -> 768

@@ -27,6 +27,7 @@ from .concept_classifier import (
     reduce_synonyms,
     text_standardization,
 )
+from .text_cache import anchor_vocab_key, class_cache_settings, load_class_cache, load_prompt_cache
 from .criterion import SetCriterion
 from .matcher import HungarianMatcher
 from .side_adapter import build_side_adapter_network
@@ -97,8 +98,45 @@ def set_env(seed=0, latent_size=256):
     for _ in range(30):
         torch.randn(1, 4, latent_size, latent_size)
 
-def get_model():
-    args = Namespace(config='diffusion_configs/PixelDiT_1024px_pixel_diffusion_stage3.yaml')
+DIFFUSION_CONFIG = "diffusion_configs/PixelDiT_1024px_pixel_diffusion_stage3.yaml"
+
+
+def pixeldit_text_encoder_name() -> str:
+    """Name of the text encoder PixelDiT is conditioned with (gemma-2-2b-it)."""
+    config = pyrallis.parse(config_class=PixelDiTInference, config_path=DIFFUSION_CONFIG, args=[])
+    return config.text_encoder.text_encoder_name
+
+
+def pixeldit_condition_prompt(condition: str) -> str:
+    """The prompt every PixelDiT pass is conditioned on (MODEL.PIXELDIT.CONDITION)."""
+    if condition == "default":
+        return local_config.default_prompt
+    if condition == "empty":
+        return ""  # PixelDiT's unconditional input (caption dropout in training)
+    raise ValueError(f"MODEL.PIXELDIT.CONDITION must be 'default' or 'empty', got {condition!r}")
+
+
+def encode_condition(tokenizer, text_encoder, prompts, device, with_chi_window=False):
+    """PixelDiT's text conditioning of `prompts`: (B, 1, 300, D) hidden states,
+    (B, 300) attention mask, (B,) token counts."""
+    max_length = 506 if with_chi_window else 300
+    caption_token = tokenizer(
+        prompts, max_length=max_length, padding="max_length", truncation=True, return_tensors="pt"
+    ).to(device)
+    select_index = [0] + list(range(-300 + 1, 0)) if with_chi_window else list(range(300))
+    caption_embs_list = [text_encoder(caption_token.input_ids[[i]], caption_token.attention_mask[[i]])[0][:, None][
+        :, :, select_index
+    ] for i in range(caption_token.input_ids.shape[0])]
+    caption_embs = torch.cat(caption_embs_list, dim=0)
+    tokens_count = caption_token.attention_mask.sum(dim=-1)
+    emb_masks = caption_token.attention_mask[:, select_index]
+    return caption_embs, emb_masks, tokens_count
+
+
+def get_model(load_text_encoder=True):
+    """Frozen PixelDiT, and its tokenizer / text encoder (Gemma), or None for
+    both when load_text_encoder is False (all text embeddings come from caches)."""
+    args = Namespace(config=DIFFUSION_CONFIG)
     config = args = pyrallis.parse(config_class=PixelDiTInference, config_path=args.config, args=[])
     from t2i.tools.download import resolve_checkpoint
     args.model_path = resolve_checkpoint("t2i/pixeldit_t2i_v1.pth")
@@ -129,18 +167,13 @@ def get_model():
     weight_dtype = get_weight_dtype(config.model.mixed_precision)
     logger.info(f"Inference with {weight_dtype}, guidance_type: {guidance_type}, flow_shift: {flow_shift}")
 
-    tokenizer, text_encoder = get_tokenizer_and_text_encoder(name=config.text_encoder.text_encoder_name, device=device)
-    for param in text_encoder.parameters():
-        param.requires_grad = False
-
-    null_caption_token = tokenizer(
-        args.negative_prompt if hasattr(args, "negative_prompt") and len(args.negative_prompt) > 0 else "",
-        max_length=max_sequence_length,
-        padding="max_length",
-        truncation=True,
-        return_tensors="pt",
-    ).to(device)
-    null_caption_embs = text_encoder(null_caption_token.input_ids, null_caption_token.attention_mask, use_cache=False)[0]
+    tokenizer, text_encoder = None, None
+    if load_text_encoder:
+        tokenizer, text_encoder = get_tokenizer_and_text_encoder(
+            name=config.text_encoder.text_encoder_name, device=device
+        )
+        for param in text_encoder.parameters():
+            param.requires_grad = False
 
     # model setting
     model_kwargs = model_init_config(config, latent_size=latent_size)
@@ -160,7 +193,7 @@ def get_model():
         del state_dict["state_dict"]["pos_embed"]
 
     missing, unexpected = model.load_state_dict(state_dict["state_dict"], strict=False)
-    return model.eval().to(torch.float32), tokenizer, text_encoder.eval()
+    return model.eval().to(torch.float32), tokenizer, text_encoder.eval() if text_encoder is not None else None
 
 
 @META_ARCH_REGISTRY.register()
@@ -217,6 +250,12 @@ class SAN(nn.Module):
         mask_head_text_proj: str = "linear",
         mask_head_text_anchor_weight: float = 0.0,
         mask_head_text_anchor_vocab: str = "",
+        mask_head_text_encoder: str = "pixeldit",
+        mask_head_text_cache: str = "",
+        mask_head_clip_model: str = "ViT-B-16",
+        mask_head_clip_pretrained: str = "openai",
+        prompt_cache: str = "",
+        pixeldit_condition: str = "default",
         mask_head_init_logit_scale: float = 20.0,
         mask_head_dropout: float = 0.0,
         mask_head_loss_weight: float = 1.0,
@@ -367,6 +406,23 @@ class SAN(nn.Module):
                 "with TEXT_PROJ 'frozen' there is none. Set one of the two."
             )
         self.mask_head_text_anchor_weight = mask_head_text_anchor_weight if mask_head else 0.0
+        # Text side of the class names: PixelDiT's own text encoder (Gemma, encoded
+        # at start-up) or CLIP sentence embeddings from MASK_HEAD.TEXT_CACHE.
+        if mask_head_text_encoder not in ("pixeldit", "clip"):
+            raise ValueError(
+                f"MODEL.CONCEPT.MASK_HEAD.TEXT_ENCODER must be 'pixeldit' or 'clip', got {mask_head_text_encoder!r}"
+            )
+        self.clip_text = concept_enabled and mask_head_text_encoder == "clip"
+        if self.clip_text and not mask_head_only:
+            raise ValueError(
+                "MODEL.CONCEPT.MASK_HEAD.TEXT_ENCODER 'clip' only feeds the mask head: concept attention runs "
+                "class names through PixelDiT's own text stream. Set MODEL.CONCEPT.MASK_HEAD.ONLY True."
+            )
+        if self.clip_text and concept_instruction_context:
+            raise ValueError(
+                "MODEL.CONCEPT.INSTRUCTION_CONTEXT prepends PixelDiT's instruction prompt; it does not apply to "
+                "MASK_HEAD.TEXT_ENCODER 'clip'. Set it False."
+            )
         if region_tokens and not 1 <= self.region_start_block <= (self.mask_head_layers or [0])[0]:
             raise ValueError(
                 f"MODEL.CONCEPT.REGION_TOKENS.START_BLOCK ({self.region_start_block}) must be in "
@@ -402,7 +458,10 @@ class SAN(nn.Module):
         # classifier. Training only runs the side adapter's layers.
         local_config.layer_count = max(self.feature_layers[-1], self.concept_depth)
 
-        self.model, self.tokenizer, self.text_encoder = get_model()
+        # Gemma is loaded only for what is not cached: the default prompt (unless
+        # PIXELDIT.PROMPT_CACHE) and PixelDiT-text class names (unless "clip").
+        need_gemma = (not prompt_cache) or (concept_enabled and not self.clip_text)
+        self.model, self.tokenizer, self.text_encoder = get_model(load_text_encoder=need_gemma)
         num_blocks = len(self.model.core.patch_blocks)
         if self.feature_layers[-1] > num_blocks:
             raise ValueError(
@@ -415,11 +474,24 @@ class SAN(nn.Module):
                 f"{self.mask_head_layers} go deeper than the {num_blocks} PixelDiT patch blocks."
             )
 
-        # The diffusion model is always conditioned on the dataset-agnostic default prompt.
-        default_emb, default_mask, default_tokens = self.embed_condition([local_config.default_prompt])
+        # The diffusion model is always conditioned on one dataset-agnostic prompt
+        # (MODEL.PIXELDIT.CONDITION): the default prompt, or the empty prompt.
+        self.condition_prompt = pixeldit_condition_prompt(pixeldit_condition)
+        if prompt_cache:
+            default_emb, default_mask, default_tokens_count = load_prompt_cache(
+                prompt_cache, pixeldit_text_encoder_name(), self.condition_prompt
+            )
+            default_emb = default_emb.to(local_config.device)
+            default_mask = default_mask.to(local_config.device)
+            default_tokens_count = torch.tensor(default_tokens_count, device=local_config.device)
+            get_root_logger().info(f"PixelDiT condition '{pixeldit_condition}' loaded from {prompt_cache}")
+        else:
+            default_emb, default_mask, default_tokens = self.embed_condition([self.condition_prompt])
+            default_tokens_count = default_tokens[0]
+            get_root_logger().info(f"PixelDiT condition '{pixeldit_condition}' encoded at start-up")
         self.default_emb = default_emb.to(torch.float32)      # (1, 1, 300, D)
         self.default_emb_mask = default_mask                  # (1, 300)
-        self.default_tokens_count = default_tokens[0]
+        self.default_tokens_count = default_tokens_count
 
         # Class names per dataset (order = contiguous GT class ids).
         self.default_dataset = train_dataset_names[0]
@@ -449,9 +521,36 @@ class SAN(nn.Module):
                 num_layers=len(self.concept_layers),
                 init_logit_scale=concept_init_logit_scale,
             )
-        if concept_enabled:
+        templates = list(concept_templates or []) or [concept_template]
+        if self.clip_text:
+            # CLIP sentence embeddings of every class-name variant in the template(s),
+            # precomputed (tools/precompute_text_embeddings.py): CLIP is never loaded.
+            required = dict(self.class_labels)
+            if mask_head and mask_head_text_anchor_vocab:
+                extra_names = load_vocabulary(mask_head_text_anchor_vocab)
+                if not extra_names:
+                    raise ValueError(
+                        f"MODEL.CONCEPT.MASK_HEAD.TEXT_ANCHOR_VOCAB {mask_head_text_anchor_vocab!r} holds no names."
+                    )
+                required[anchor_vocab_key(mask_head_text_anchor_vocab)] = extra_names
+            settings = class_cache_settings(
+                mask_head_clip_model, mask_head_clip_pretrained, templates,
+                concept_clean_names, concept_split_synonyms,
+            )
+            cached = load_class_cache(mask_head_text_cache, settings, required)
+            for name in self.class_labels:
+                embs, variant_class = cached[name]
+                self.concept_embs[name] = embs.to(local_config.device)
+                self.concept_variant_class[name] = variant_class.to(local_config.device)
+            if len(required) > len(self.class_labels):
+                extra_anchor_embs = cached[anchor_vocab_key(mask_head_text_anchor_vocab)][0]
+            get_root_logger().info(
+                f"Mask-head-only classifier, CLIP {mask_head_clip_model}/{mask_head_clip_pretrained} class "
+                f"embeddings from {mask_head_text_cache}: "
+                f"{ {k: v.shape[0] for k, v in self.concept_embs.items()} } concepts, templates {templates}"
+            )
+        elif concept_enabled:
             # Class-name embeddings: concept tokens, and the mask head's text side.
-            templates = list(concept_templates or []) or [concept_template]
             context = instruction_prefix(local_config.default_prompt) if concept_instruction_context else ""
             for name, labels in self.class_labels.items():
                 embs, variant_class, self.concept_position = encode_concepts(
@@ -518,8 +617,11 @@ class SAN(nn.Module):
                 remap[keep] = torch.arange(keep.numel(), device=local_config.device)
                 self.concept_train_vocab[name] = (keep, remap)
 
+        had_text_encoder = self.text_encoder is not None
         del self.tokenizer
         del self.text_encoder
+        if had_text_encoder and torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
         # amp_dtype: autocast dtype of the trainable side adapter (None = fp32).
         # backbone_dtype: dtype the frozen PixelDiT is stored and run in. The two
@@ -595,7 +697,8 @@ class SAN(nn.Module):
                     anchor_concepts=anchor if self.mask_head_text_anchor_weight > 0 else None,
                 )
                 get_root_logger().info(
-                    f"Mask head text side: {mask_head_text_proj}, anchor vocabulary {anchor.shape[0]} "
+                    f"Mask head text side: {mask_head_text_encoder} -> {mask_head_text_proj}, "
+                    f"anchor vocabulary {anchor.shape[0]} "
                     f"names, anchor loss weight {self.mask_head_text_anchor_weight}"
                 )
             if image_lora:
@@ -696,6 +799,12 @@ class SAN(nn.Module):
             "mask_head_text_proj": cfg.MODEL.CONCEPT.MASK_HEAD.TEXT_PROJ,
             "mask_head_text_anchor_weight": cfg.MODEL.CONCEPT.MASK_HEAD.TEXT_ANCHOR_WEIGHT,
             "mask_head_text_anchor_vocab": cfg.MODEL.CONCEPT.MASK_HEAD.TEXT_ANCHOR_VOCAB,
+            "mask_head_text_encoder": cfg.MODEL.CONCEPT.MASK_HEAD.TEXT_ENCODER,
+            "mask_head_text_cache": cfg.MODEL.CONCEPT.MASK_HEAD.TEXT_CACHE,
+            "mask_head_clip_model": cfg.MODEL.CONCEPT.MASK_HEAD.CLIP_MODEL,
+            "mask_head_clip_pretrained": cfg.MODEL.CONCEPT.MASK_HEAD.CLIP_PRETRAINED,
+            "prompt_cache": cfg.MODEL.PIXELDIT.PROMPT_CACHE,
+            "pixeldit_condition": cfg.MODEL.PIXELDIT.CONDITION,
             "mask_head_init_logit_scale": cfg.MODEL.CONCEPT.MASK_HEAD.INIT_LOGIT_SCALE,
             "mask_head_dropout": cfg.MODEL.CONCEPT.MASK_HEAD.DROPOUT,
             "mask_head_loss_weight": cfg.MODEL.CONCEPT.MASK_HEAD.LOSS_WEIGHT,
@@ -715,23 +824,14 @@ class SAN(nn.Module):
         }
     
     def embed_condition(self, prompts, with_chi_window=False):
-        max_length = 506 if with_chi_window else 300
-        caption_token = self.tokenizer(
-            prompts, max_length=max_length, padding="max_length", truncation=True, return_tensors="pt"
-        ).to(local_config.device)
-        select_index = [0] + list(range(-300 + 1, 0)) if with_chi_window else list(range(300))
-        caption_embs_list = [self.text_encoder(caption_token.input_ids[[i]], caption_token.attention_mask[[i]])[0][:, None][
-            :, :, select_index
-        ] for i in range(caption_token.input_ids.shape[0])]
-        caption_embs = torch.cat(caption_embs_list, dim=0)
-        tokens_count = caption_token.attention_mask.sum(dim=-1)
-        emb_masks = caption_token.attention_mask[:, select_index]
-        return caption_embs, emb_masks, tokens_count
+        return encode_condition(
+            self.tokenizer, self.text_encoder, prompts, local_config.device, with_chi_window=with_chi_window
+        )
     
     def run_diffusion_model(self, image, segment_data, timestep=None):
         """One forward pass of the frozen PixelDiT on `image` at flow time `timestep`
         (default local_config.timestep, for the clean image), conditioned on the
-        default prompt. `image` must already carry the noise of that timestep. Fills
+        MODEL.PIXELDIT.CONDITION prompt. `image` must already carry the noise of that timestep. Fills
         segment_data["hw"] and segment_data["features"] (see PixDiT_T2I.forward)."""
         emb = self.default_emb
         emb_mask = self.default_emb_mask
@@ -906,7 +1006,8 @@ class SAN(nn.Module):
         mask_bias = None
         if "mask" in self.region_bias:
             mask_bias = torch.log(w.clamp(min=1e-12)).clamp(min=-self.region_bias_clamp)[None, None]
-        # Learned bias from the side adapter: (layers, heads, S, h*w), one per block.
+        # Learned bias from the side adapter: (layers, heads, S, h*w) bf16, one per
+        # block. Built here from its factors for this image's S queries only.
         learned = None
         if "learned" in self.region_bias:
             ab = concept_out.get("attn_bias")
@@ -915,16 +1016,19 @@ class SAN(nn.Module):
                     "REGION_TOKENS.BIAS 'learned' needs the side adapter's attention bias "
                     "(predicted masks with SHARED_PASS)."
                 )
-            ab = ab[i]                                                          # (l, H, Q, hs, ws)
-            if query_idx is not None:
-                ab = ab[:, :, query_idx]
+            if query_idx is None and ab.shape[3] != w.shape[0]:
+                raise RuntimeError(
+                    f"REGION_TOKENS.BIAS 'learned': {w.shape[0]} masks but {ab.shape[3]} queries; "
+                    "pass the query indices of the masks."
+                )
+            ab = ab.bias(i, query_idx)                                          # (l, H, S, hs, ws) bf16
             hw = concept_out["hw"]
             if tuple(ab.shape[-2:]) != tuple(hw):
                 l, H, S = ab.shape[:3]
                 ab = F.interpolate(
                     ab.reshape(l * H, S, *ab.shape[-2:]), size=hw, mode="bilinear", align_corners=False
                 ).reshape(l, H, S, *hw)
-            learned = ab.flatten(-2).float()
+            learned = ab.flatten(-2)
 
         def block_bias(k):
             b = mask_bias

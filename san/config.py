@@ -195,7 +195,26 @@ def add_san_config(cfg):
     #       encoder's space, standardised (per-dimension mean / std of the anchor
     #       vocabulary below, fixed); the image MLP maps the masks into that space
     #       (EMBED_DIM is ignored: the embedding size is the text encoder's).
+    #   "talk2dino": Talk2DINO's projection psi (Linear -> tanh -> Linear into
+    #       EMBED_DIM) on the raw text vectors; meant for TEXT_ENCODER "clip".
     cfg.MODEL.CONCEPT.MASK_HEAD.TEXT_PROJ = "linear"
+    # Text encoder of the class names (the mask head's text side):
+    #   "pixeldit": PixelDiT's own text encoder (Gemma), hidden states of the
+    #       name's tokens (CONCEPT.POOL), encoded at start-up.
+    #   "clip": CLIP sentence embeddings (encode_text, the EOT token after the
+    #       text projection) of every name variant in CONCEPT.TEMPLATE(S), as in
+    #       Talk2DINO. Precomputed by tools/precompute_text_embeddings.py into
+    #       TEXT_CACHE, so CLIP is never loaded while training / evaluating.
+    #       Needs MASK_HEAD.ONLY. CLEAN_NAMES / SPLIT_SYNONYMS / TEMPLATE(S) apply
+    #       (the cache must be rebuilt when they change); POOL and
+    #       INSTRUCTION_CONTEXT do not.
+    cfg.MODEL.CONCEPT.MASK_HEAD.TEXT_ENCODER = "pixeldit"
+    # "clip": cache file (all DATASETS.TRAIN / TEST vocabularies + TEXT_ANCHOR_VOCAB).
+    cfg.MODEL.CONCEPT.MASK_HEAD.TEXT_CACHE = ""
+    # "clip": open_clip model / pretrained tag (ViT-B-16 / openai = the OpenAI
+    # CLIP ViT-B/16 text encoder Talk2DINO uses).
+    cfg.MODEL.CONCEPT.MASK_HEAD.CLIP_MODEL = "ViT-B-16"
+    cfg.MODEL.CONCEPT.MASK_HEAD.CLIP_PRETRAINED = "openai"
     # "linear" / "mlp" only: weight of a loss keeping the projected class names'
     # pairwise cosine similarities close to those of the frozen, standardised
     # names (logged as loss_mask_head_text_anchor). 0 = off. The loss is a mean
@@ -281,6 +300,15 @@ def add_san_config(cfg):
     #         trained in bf16; float16 lacks its range and can overflow to inf/NaN).
     # "float32": always float32.  "amp": always the autocast dtype, even float16.
     cfg.MODEL.PIXELDIT.PRECISION = "auto"
+    # Text condition of every PixelDiT pass:
+    #   "default": t2i.config.default_prompt (instruction + generic scene prompt).
+    #   "empty":   the empty prompt "", i.e. PixelDiT's unconditional input (Gemma
+    #              encoding of "" padded to 300 tokens, as in its caption dropout).
+    cfg.MODEL.PIXELDIT.CONDITION = "default"
+    # Cached Gemma encoding of that prompt (tools/precompute_text_embeddings.py).
+    # "" = encode it at start-up. With it and MASK_HEAD.TEXT_ENCODER "clip", Gemma
+    # is never loaded. Use one file per CONDITION (the cache records its prompt).
+    cfg.MODEL.PIXELDIT.PROMPT_CACHE = ""
     # side adapter
     cfg.MODEL.SIDE_ADAPTER = CN()
     # "PixelDiTSideAdapterNetwork": masks + objectness, fused with PixelDiT features.

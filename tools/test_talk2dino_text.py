@@ -1,0 +1,163 @@
+"""CPU checks of the CLIP / Talk2DINO text side of the mask head
+(MODEL.CONCEPT.MASK_HEAD.TEXT_ENCODER "clip", TEXT_PROJ "talk2dino") and of the
+text-embedding caches (san/model/text_cache.py).
+
+    python tools/test_talk2dino_text.py
+"""
+import os
+import sys
+import tempfile
+
+import torch
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from san.model.concept_classifier import (  # noqa: E402
+    MaskEmbedHead,
+    class_name_variants,
+    encode_concepts_sentence,
+    text_standardization,
+)
+from san.model.text_cache import (  # noqa: E402
+    anchor_vocab_key,
+    class_cache_settings,
+    load_class_cache,
+    load_prompt_cache,
+    save_class_cache,
+    save_prompt_cache,
+)
+
+FEAT, TEXT, EMBED, LAYERS, Q, P = 48, 32, 24, 1, 5, 16
+NAMES = ["cat", "diningtable", "chest of drawers, chest, bureau, dresser", "sky-other-merged"]
+
+
+def fake_encoder(dim=TEXT):
+    """Deterministic stand-in for CLIP encode_text: one vector per prompt string."""
+    seen = []
+
+    def encode(prompts):
+        seen.extend(prompts)
+        out = []
+        for p in prompts:
+            g = torch.Generator().manual_seed(abs(hash(p)) % (2 ** 31))
+            out.append(torch.randn(dim, generator=g))
+        return torch.stack(out)
+
+    return encode, seen
+
+
+def test_sentence_encoding():
+    encode, seen = fake_encoder()
+    embs, vc = encode_concepts_sentence(encode, NAMES, template="A picture of a {target}",
+                                        clean_names=True, split_synonyms=True)
+    variants = [v for n in NAMES for v in class_name_variants(n, True, True)]
+    assert embs.shape == (len(variants), TEXT)
+    assert vc.tolist() == [k for k, n in enumerate(NAMES) for _ in class_name_variants(n, True, True)]
+    assert "A picture of a dining table" in seen and "A picture of a sky" in seen
+    assert "A picture of a bureau" in seen
+    # Template ensemble = mean over the templates of each variant.
+    encode2, _ = fake_encoder()
+    t = ["A picture of a {target}", "A photo of a {target}."]
+    e2, _ = encode_concepts_sentence(encode2, ["cat"], template=t, batch_size=1)
+    ref = torch.stack([encode2(["A picture of a cat"])[0], encode2(["A photo of a cat."])[0]]).mean(0)
+    assert torch.allclose(e2[0], ref)
+    try:
+        encode_concepts_sentence(encode, ["cat"], template="no target here")
+        raise AssertionError("bad template accepted")
+    except ValueError:
+        pass
+
+
+def test_talk2dino_head():
+    torch.manual_seed(0)
+    head = MaskEmbedHead(FEAT, TEXT, LAYERS, embed_dim=EMBED, hidden_dim=40, text_proj="talk2dino")
+    lin_a, act, lin_b = head.text_proj
+    assert isinstance(act, torch.nn.Tanh)
+    assert (lin_a.in_features, lin_a.out_features, lin_b.out_features) == (TEXT, EMBED, EMBED)
+    t = torch.randn(6, TEXT) * 5
+    ref = torch.nn.functional.normalize(lin_b(torch.tanh(lin_a(t))), dim=-1)
+    assert torch.allclose(head.text_embeddings(t), ref, atol=1e-6)
+    # End to end: logits and gradients reach psi, the image MLP and the scale.
+    feats = {6: torch.randn(P, FEAT)}
+    w = torch.rand(Q, P)
+    vc = torch.tensor([0, 1, 1, 2, 3, 3])
+    logits = head.logits(feats, w, t, vc, num_classes=4, reduce="max")
+    assert logits.shape == (Q, 4)
+    torch.nn.functional.cross_entropy(logits, torch.tensor([0, 1, 2, 3, 0])).backward()
+    for name, p in head.named_parameters():
+        if name == "layer_logits":  # softmax over a single layer: constant
+            continue
+        assert p.grad is not None and p.grad.abs().sum() > 0, name
+    # Region-token path (tokens instead of pooled features).
+    out = head.logits(None, None, t, vc, 4, tokens={6: torch.randn(Q, FEAT)})
+    assert out.shape == (Q, 4)
+    # Anchor loss runs on psi too.
+    mean, std = text_standardization(t)
+    head2 = MaskEmbedHead(FEAT, TEXT, LAYERS, embed_dim=EMBED, text_proj="talk2dino",
+                          text_mean=mean, text_std=std, anchor_concepts=t)
+    assert head2.text_anchor_loss() is not None
+
+
+def test_class_cache():
+    encode, _ = fake_encoder()
+    settings = class_cache_settings("ViT-B-16", "openai", ["A picture of a {target}"], True, True)
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "sub", "classes.pt")
+        e1, v1 = encode_concepts_sentence(encode, NAMES, clean_names=True, split_synonyms=True)
+        save_class_cache(path, settings, {"coco": (NAMES, e1, v1)})
+        e2, v2 = encode_concepts_sentence(encode, ["dog", "tree"], clean_names=True, split_synonyms=True)
+        # Merge: a second run adds a vocabulary and keeps the first.
+        save_class_cache(path, settings, {"ade": (["dog", "tree"], e2, v2)})
+        vocab = os.path.join(d, "anchor.txt")
+        ak = anchor_vocab_key(vocab)
+        save_class_cache(path, settings, {ak: (["lamp"], e2[:1], torch.tensor([0]))})
+        got = load_class_cache(path, settings, {"coco": NAMES, "ade": ["dog", "tree"], ak: ["lamp"]})
+        assert torch.equal(got["coco"][0], e1) and torch.equal(got["coco"][1], v1)
+        assert torch.equal(got["ade"][0], e2)
+        # Every mismatch is refused.
+        for bad in (
+            lambda: load_class_cache(path, settings, {"voc": ["x"]}),                      # missing dataset
+            lambda: load_class_cache(path, settings, {"coco": NAMES[::-1]}),               # names changed
+            lambda: load_class_cache(path, dict(settings, templates=["A photo of {target}"]), {"coco": NAMES}),
+            lambda: load_class_cache(path, dict(settings, clip_model="ViT-L-14"), {"coco": NAMES}),
+            lambda: load_class_cache(os.path.join(d, "none.pt"), settings, {"coco": NAMES}),
+            lambda: load_class_cache("", settings, {"coco": NAMES}),
+        ):
+            try:
+                bad()
+                raise AssertionError("mismatched cache accepted")
+            except (KeyError, ValueError, FileNotFoundError):
+                pass
+        # Other settings: no merge, the old vocabularies are dropped.
+        other = dict(settings, split_synonyms=False)
+        save_class_cache(path, other, {"ade": (["dog", "tree"], e2, v2)})
+        try:
+            load_class_cache(path, other, {"coco": NAMES})
+            raise AssertionError("stale vocabulary kept across settings")
+        except KeyError:
+            pass
+
+
+def test_prompt_cache():
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "prompt.pt")
+        emb, mask = torch.randn(1, 1, 300, 8, dtype=torch.bfloat16), torch.ones(1, 300, dtype=torch.long)
+        save_prompt_cache(path, "gemma-2-2b-it", "hello", emb, mask, 7)
+        e, m, n = load_prompt_cache(path, "gemma-2-2b-it", "hello")
+        assert e.dtype == torch.float32 and torch.equal(e, emb.float()) and torch.equal(m, mask) and n == 7
+        # The empty prompt (MODEL.PIXELDIT.CONDITION "empty") is a prompt like any other.
+        empty = os.path.join(d, "empty.pt")
+        save_prompt_cache(empty, "gemma-2-2b-it", "", emb, mask, 1)
+        assert load_prompt_cache(empty, "gemma-2-2b-it", "")[2] == 1
+        for p, args in ((path, ("gemma-2-9b", "hello")), (path, ("gemma-2-2b-it", "other prompt")),
+                        (path, ("gemma-2-2b-it", "")), (empty, ("gemma-2-2b-it", "hello"))):
+            try:
+                load_prompt_cache(p, *args)
+                raise AssertionError("mismatched prompt cache accepted")
+            except ValueError:
+                pass
+
+
+if __name__ == "__main__":
+    for fn in (test_sentence_encoding, test_talk2dino_head, test_class_cache, test_prompt_cache):
+        fn()
+        print(f"ok  {fn.__name__}")

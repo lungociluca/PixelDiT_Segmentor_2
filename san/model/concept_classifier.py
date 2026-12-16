@@ -154,6 +154,45 @@ def encode_concepts(
     return torch.stack(embs, dim=0), torch.tensor(classes, dtype=torch.long), start
 
 
+@torch.no_grad()
+def encode_concepts_sentence(
+    encode_fn,
+    names: List[str],
+    template="A picture of a {target}",
+    clean_names: bool = False,
+    split_synonyms: bool = False,
+    batch_size: int = 256,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Sentence-level text vectors for the concepts of every class, for a
+    contrastive text encoder such as CLIP (MASK_HEAD.TEXT_ENCODER "clip").
+
+    Same variants as encode_concepts (cleaned / split into synonyms), but every
+    variant is encoded as a whole prompt: encode_fn(List[str]) -> (B, D), e.g.
+    CLIP's encode_text (the EOT token after the text projection, unnormalised,
+    as Talk2DINO feeds it to its projection). The prompts of a variant are
+    averaged over the templates.
+
+    Returns (N, D) float32 embeddings (N >= K variants) and the (N,) class index
+    of every variant."""
+    templates = [template] if isinstance(template, str) else list(template)
+    if not templates:
+        raise ValueError("MODEL.CONCEPT.TEMPLATE(S): no template given.")
+    for t in templates:
+        if t.count("{target}") != 1:
+            raise ValueError(f"Concept templates need exactly one '{{target}}', got {t!r}")
+    variants, classes = [], []
+    for k, name in enumerate(names):
+        for variant in class_name_variants(name, clean=clean_names, split=split_synonyms):
+            variants.append(variant)
+            classes.append(k)
+    prompts = [t.format(target=v) for v in variants for t in templates]
+    out = []
+    for i in range(0, len(prompts), batch_size):
+        out.append(encode_fn(prompts[i:i + batch_size]).float().cpu())
+    embs = torch.cat(out).view(len(variants), len(templates), -1).mean(1)
+    return embs, torch.tensor(classes, dtype=torch.long)
+
+
 def text_standardization(concepts: torch.Tensor, rel_floor: float = 0.01) -> Tuple[torch.Tensor, torch.Tensor]:
     """Per-dimension mean and std of (N, D) text vectors, for MaskEmbedHead's
     frozen text space. The std is floored at rel_floor * its median, so that
@@ -360,6 +399,11 @@ class MaskEmbedHead(nn.Module):
         trainable, but the cosine similarities between projected names are pulled
         towards those of the frozen (standardised) names, over the anchor
         vocabulary, so the projection cannot reshape the text space freely.
+
+    text_proj "talk2dino": the text projection psi of Talk2DINO (Barsellotti et
+    al., arXiv:2411.19331), psi(t) = W_b tanh(W_a t + b_a) + b_b, applied to the
+    raw (unnormalised) CLIP sentence embedding, no normalisation in front. Meant
+    for MASK_HEAD.TEXT_ENCODER "clip"; the anchor loss works with it as well.
     """
 
     def __init__(
@@ -383,9 +427,10 @@ class MaskEmbedHead(nn.Module):
         recomputed from the class names when the model is built, so checkpoints
         do not carry them and older checkpoints still load."""
         super().__init__()
-        if text_proj not in ("linear", "mlp", "frozen"):
+        if text_proj not in ("linear", "mlp", "frozen", "talk2dino"):
             raise ValueError(
-                f"MODEL.CONCEPT.MASK_HEAD.TEXT_PROJ must be 'linear', 'mlp' or 'frozen', got {text_proj!r}"
+                "MODEL.CONCEPT.MASK_HEAD.TEXT_PROJ must be 'linear', 'mlp', 'frozen' or 'talk2dino', "
+                f"got {text_proj!r}"
             )
         if text_proj == "frozen" and (text_mean is None or text_std is None):
             raise ValueError("MaskEmbedHead: text_proj 'frozen' needs text_mean and text_std.")
@@ -400,7 +445,13 @@ class MaskEmbedHead(nn.Module):
             nn.Linear(hidden_dim, embed_dim),
         )
         self.text_proj = None
-        if text_proj != "frozen":
+        if text_proj == "talk2dino":
+            # Talk2DINO's ProjectionLayer (act tanh, hidden_layer True): the hidden
+            # width is the target embedding size.
+            self.text_proj = nn.Sequential(
+                nn.Linear(text_dim, embed_dim), nn.Tanh(), nn.Linear(embed_dim, embed_dim)
+            )
+        elif text_proj != "frozen":
             # The text-encoder hidden states have a large, uneven scale: normalise first.
             text_layers = [nn.LayerNorm(text_dim)]
             if text_proj == "linear":

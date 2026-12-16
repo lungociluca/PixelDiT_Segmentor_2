@@ -19,6 +19,48 @@ from .side_adapter import SIDE_ADAPTER_REGISTRY, RegionwiseSideAdapterNetwork
 from .timm_wrapper import PatchEmbed
 
 
+class AttnBiasFactors:
+    """The learned attention bias in factored form, bias[l, h, q] = <query
+    embedding q, pixel embedding (l, h)>, kept in bfloat16.
+
+    The full bias [B, layers, heads, N, h, w] is never built: the region tokens
+    only need the queries the matcher assigned (training) or the kept masks
+    (inference), so it is computed per image for those queries (bias()).
+      query: [B, N, C]               query embeddings
+      pixel: [B, layers, heads, C, h, w] per-pixel embeddings
+    """
+
+    dtype = torch.bfloat16
+
+    def __init__(self, query: torch.Tensor, pixel: torch.Tensor):
+        self.query = query.to(self.dtype)
+        self.pixel = pixel.to(self.dtype)
+
+    @property
+    def shape(self):
+        """Shape the full bias would have: (B, layers, heads, N, h, w)."""
+        b, n, _ = self.query.shape
+        _, l, hd, _, h, w = self.pixel.shape
+        return (b, l, hd, n, h, w)
+
+    def bias(self, i: int, query_idx: Optional[torch.Tensor] = None) -> torch.Tensor:
+        """[layers, heads, S, h, w] bfloat16 bias of image i for the queries
+        query_idx (S,) (None = all N)."""
+        q = self.query[i] if query_idx is None else self.query[i, query_idx]   # (S, C)
+        p = self.pixel[i]                                                      # (l, n, C, h, w)
+        l, n, c, h, w = p.shape
+        # Batched over (layer, head): p.reshape is a view, so nothing of the size of
+        # the pixel embeddings is copied (an einsum would permute C to the end).
+        # bf16 throughout: autocast would otherwise run the product in its own dtype.
+        with torch.autocast(q.device.type, enabled=False):
+            out = torch.matmul(q, p.reshape(l * n, c, h * w))                  # (l*n, S, h*w)
+        return out.reshape(l, n, q.shape[0], h, w)
+
+    def full(self) -> torch.Tensor:
+        """The whole bias [B, layers, heads, N, h, w] (tests / inspection only)."""
+        return torch.stack([self.bias(i) for i in range(self.query.shape[0])])
+
+
 class MaskObjectnessDecoder(nn.Module):
     """Query/pixel MLPs -> mask logits, plus a linear class head on the queries."""
 
@@ -75,7 +117,7 @@ class MaskObjectnessDecoder(nn.Module):
 
     def forward(
         self, query: torch.Tensor, x: torch.Tensor, with_bias: bool = False
-    ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+    ) -> Tuple[torch.Tensor, torch.Tensor, Optional[AttnBiasFactors]]:
         # query: [B,N,C]  x: [B,C,H,W]
         class_logits = self.class_embed(query)  # [B,N,K+1]
         query_embed = self.query_mlp(query)
@@ -94,8 +136,8 @@ class MaskObjectnessDecoder(nn.Module):
             attn = self.attn_mlp(xb)  # [B, L*Hd*C, H, W]
             b, _, h, w = attn.shape
             attn = attn.reshape(b, self.bias_layers, self.bias_heads, self.embed_channels, h, w)
-            with torch.autocast(query.device.type, enabled=False):
-                attn_bias = torch.einsum("bqc,blnchw->blnqhw", q.float(), attn.float())
+            # Factored, bf16: the bias is built per image for the queries in use.
+            attn_bias = AttnBiasFactors(q, attn)
         return mask_preds, class_logits, attn_bias
 
 
@@ -112,7 +154,7 @@ class PixelDiTSideAdapterNetwork(RegionwiseSideAdapterNetwork):
       mask_preds:   [B, N, h, w] mask logits on the side ViT's patch grid
       class_logits: [B, N, K + 1] (K = 1 for class-agnostic training)
     and, after enable_attn_bias, a third value: the attention bias of the last
-    output only, [B, layers, heads, N, h, w].
+    output only, as AttnBiasFactors (bias(i, queries) -> [layers, heads, S, h, w]).
     """
 
     def enable_attn_bias(self, num_layers, num_heads, detach_inputs=False):

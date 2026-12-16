@@ -58,3 +58,5 @@ wandb
 amlt
 
 debug
+# precomputed text embeddings (tools/precompute_text_embeddings.py)
+text_cache/

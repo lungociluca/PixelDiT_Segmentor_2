@@ -196,12 +196,14 @@ def check_learned_bias():
         dec.enable_attn_bias(num_layers=2, num_heads=4, mlp_channels=24, mlp_num_layers=3, detach_inputs=detach)
         q = torch.randn(2, 7, 32, device=device, requires_grad=True)
         x = torch.randn(2, 32, 8, 6, device=device)
-        m, c, b = dec(q, x, with_bias=True)
+        m, c, f = dec(q, x, with_bias=True)
         assert m.shape == (2, 7, 8, 6) and c.shape == (2, 7, 2), (m.shape, c.shape)
-        assert b.shape == (2, 2, 4, 7, 8, 6), b.shape
+        assert f.shape == (2, 2, 4, 7, 8, 6), f.shape
+        b = f.full()
+        assert b.shape == f.shape and b.dtype == torch.bfloat16, (b.shape, b.dtype)
         assert b.abs().max().item() == 0.0, "the learned bias must start at 0"
         assert dec(q, x)[2] is None
-        (b.square().sum() + (b * torch.randn_like(b)).sum()).backward()
+        (b.float().square().sum() + (b.float() * torch.randn(b.shape, device=device)).sum()).backward()
         assert dec.attn_mlp.layers[-1].weight.grad.abs().sum() > 0, "no gradient into the bias branch"
         # The query MLP only gets bias gradients when not detached (at init the
         # zero last layer blocks them anyway, so check after a step).
@@ -209,8 +211,20 @@ def check_learned_bias():
             dec.attn_mlp.layers[-1].weight.normal_(0, 0.1)
         q.grad = None
         dec.zero_grad()
-        _, _, b = dec(q, x, with_bias=True)
-        b.sum().backward()
+        _, _, f = dec(q, x, with_bias=True)
+        # Matched queries only, per image: the same values as the full bias, and
+        # close to the fp32 product (bf16 rounding only).
+        idx = torch.tensor([5, 0, 3], device=device)
+        sel = f.bias(1, idx)
+        assert sel.shape == (2, 4, 3, 8, 6) and sel.dtype == torch.bfloat16, (sel.shape, sel.dtype)
+        assert torch.equal(sel, f.full()[1][:, :, idx])
+        with torch.no_grad():
+            qe = dec.query_mlp(q)
+            pe = dec.attn_mlp(x).reshape(2, 2, 4, dec.embed_channels, 8, 6)
+            ref = torch.einsum("bqc,blnchw->blnqhw", qe.float(), pe.float())
+        rel = (f.full().float() - ref).abs().max() / ref.abs().max()
+        assert rel < 2e-2, f"bf16 bias deviates from fp32 by {rel:.3g} (relative)"
+        sel.float().sum().backward()
         has = dec.query_mlp.layers[0].weight.grad is not None and dec.query_mlp.layers[0].weight.grad.abs().sum() > 0
         assert has != detach, f"detach_inputs={detach} but query-MLP gradient present={has}"
     print("learned attention bias branch: ok")
