@@ -20,6 +20,7 @@ from .concept_classifier import (
     ConceptLoRA,
     ConceptMaskClassifier,
     MaskEmbedHead,
+    in_batch_infonce,
     encode_concepts,
     ensemble_probs,
     instruction_prefix,
@@ -260,6 +261,7 @@ class SAN(nn.Module):
         mask_head_init_logit_scale: float = 20.0,
         mask_head_dropout: float = 0.0,
         mask_head_loss_weight: float = 1.0,
+        mask_head_loss: str = "ce",
         mask_head_ensemble_alpha: float = 0.5,
         mask_head_only: bool = False,
         shared_pass: bool = False,
@@ -396,6 +398,9 @@ class SAN(nn.Module):
         if not 0.0 <= mask_head_ensemble_alpha <= 1.0:
             raise ValueError(f"MODEL.CONCEPT.MASK_HEAD.ENSEMBLE_ALPHA must be in [0, 1], got {mask_head_ensemble_alpha}")
         self.mask_head_loss_weight = mask_head_loss_weight
+        if mask_head_loss not in ("ce", "infonce"):
+            raise ValueError(f"MODEL.CONCEPT.MASK_HEAD.LOSS must be 'ce' or 'infonce', got {mask_head_loss!r}")
+        self.mask_head_loss = mask_head_loss
         self.mask_head_alpha = mask_head_ensemble_alpha
         if mask_head_text_anchor_weight < 0:
             raise ValueError(
@@ -814,6 +819,7 @@ class SAN(nn.Module):
             "mask_head_init_logit_scale": cfg.MODEL.CONCEPT.MASK_HEAD.INIT_LOGIT_SCALE,
             "mask_head_dropout": cfg.MODEL.CONCEPT.MASK_HEAD.DROPOUT,
             "mask_head_loss_weight": cfg.MODEL.CONCEPT.MASK_HEAD.LOSS_WEIGHT,
+            "mask_head_loss": cfg.MODEL.CONCEPT.MASK_HEAD.LOSS,
             "mask_head_ensemble_alpha": cfg.MODEL.CONCEPT.MASK_HEAD.ENSEMBLE_ALPHA,
             "mask_head_only": cfg.MODEL.CONCEPT.MASK_HEAD.ONLY,
             "shared_pass": cfg.MODEL.CONCEPT.SHARED_PASS,
@@ -1067,9 +1073,12 @@ class SAN(nn.Module):
         if concept_logits is not None:
             losses["loss_concept_cls"] = F.cross_entropy(concept_logits, targets, label_smoothing=ls)
         if head_logits is not None:
-            losses["loss_mask_head_cls"] = self.mask_head_loss_weight * F.cross_entropy(
-                head_logits, targets, label_smoothing=ls
-            )
+            if self.mask_head_loss == "infonce":
+                # Talk2DINO: symmetric InfoNCE over the batch's masks and prompts, no smoothing.
+                head_loss = in_batch_infonce(head_logits, targets)
+            else:
+                head_loss = F.cross_entropy(head_logits, targets, label_smoothing=ls)
+            losses["loss_mask_head_cls"] = self.mask_head_loss_weight * head_loss
             losses.update(self._text_anchor_loss())
         try:
             from detectron2.utils.events import get_event_storage

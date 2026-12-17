@@ -239,6 +239,13 @@ def add_san_config(cfg):
     cfg.MODEL.CONCEPT.MASK_HEAD.INIT_LOGIT_SCALE = 20.0
     cfg.MODEL.CONCEPT.MASK_HEAD.DROPOUT = 0.0
     cfg.MODEL.CONCEPT.MASK_HEAD.LOSS_WEIGHT = 1.0
+    # Classification loss of the mask head on the matched masks:
+    #   "ce":      cross-entropy over the whole training vocabulary
+    #              (LORA.LABEL_SMOOTHING applies).
+    #   "infonce": Talk2DINO's symmetric InfoNCE with in-batch negatives: only the
+    #              classes present in the batch, mask -> prompt and prompt -> masks
+    #              (masks of the same class are all positives), no label smoothing.
+    cfg.MODEL.CONCEPT.MASK_HEAD.LOSS = "ce"
     # 0 = concept classifier only, 1 = mask head only.
     cfg.MODEL.CONCEPT.MASK_HEAD.ENSEMBLE_ALPHA = 0.5
     # Classify with the mask head alone: no concept tokens in the backbone pass, no

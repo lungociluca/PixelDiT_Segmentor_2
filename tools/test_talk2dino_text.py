@@ -134,6 +134,41 @@ def test_image_proj_none():
             pass
 
 
+def test_in_batch_infonce():
+    from san.model.concept_classifier import in_batch_infonce
+
+    F = torch.nn.functional
+    torch.manual_seed(0)
+    K = 10
+    logits = torch.randn(7, K) * 3
+    targets = torch.tensor([4, 1, 4, 7, 1, 1, 9])
+    # Reference with explicit loops: present classes 1, 4, 7, 9.
+    present = [1, 4, 7, 9]
+    sim = logits[:, present]
+    t = torch.tensor([present.index(int(c)) for c in targets])
+    m2t = torch.stack([-sim[i].log_softmax(0)[t[i]] for i in range(7)]).mean()
+    t2m = []
+    for p in range(4):
+        lp = sim[:, p].log_softmax(0)
+        t2m.append(-lp[t == p].mean())
+    ref = 0.5 * (m2t + torch.stack(t2m).mean())
+    got = in_batch_infonce(logits, targets)
+    assert torch.allclose(got, ref, atol=1e-6), (got, ref)
+    # Absent classes do not matter; only the in-batch prompts are negatives.
+    l2 = logits.clone()
+    l2[:, [0, 2, 3, 5, 6, 8]] += 100.0
+    assert torch.allclose(in_batch_infonce(l2, targets), got, atol=1e-6)
+    # One mask per class, CLIP's square case: matches the textbook symmetric loss.
+    sq = torch.randn(5, 5)
+    clip = 0.5 * (F.cross_entropy(sq, torch.arange(5)) + F.cross_entropy(sq.T, torch.arange(5)))
+    assert torch.allclose(in_batch_infonce(sq, torch.arange(5)), clip, atol=1e-6)
+    # Gradients flow; a single mask of a single class gives no signal.
+    x = logits.clone().requires_grad_()
+    in_batch_infonce(x, targets).backward()
+    assert x.grad[:, [1, 4, 7, 9]].abs().sum() > 0 and x.grad[:, [0, 2]].abs().sum() == 0
+    assert in_batch_infonce(torch.randn(1, K), torch.tensor([3])).item() == 0.0
+
+
 def test_class_cache():
     encode, _ = fake_encoder()
     settings = class_cache_settings("ViT-B-16", "openai", ["A picture of a {target}"], True, True)
@@ -195,6 +230,6 @@ def test_prompt_cache():
 
 
 if __name__ == "__main__":
-    for fn in (test_sentence_encoding, test_talk2dino_head, test_image_proj_none, test_class_cache, test_prompt_cache):
+    for fn in (test_sentence_encoding, test_talk2dino_head, test_image_proj_none, test_in_batch_infonce, test_class_cache, test_prompt_cache):
         fn()
         print(f"ok  {fn.__name__}")

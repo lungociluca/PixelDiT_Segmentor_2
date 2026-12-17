@@ -193,6 +193,28 @@ def encode_concepts_sentence(
     return embs, torch.tensor(classes, dtype=torch.long)
 
 
+def in_batch_infonce(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+    """Symmetric InfoNCE with in-batch negatives (Talk2DINO's loss, CLIP-style),
+    for masks against class prompts.
+
+    logits:  (M, K) scaled similarities of the batch's M matched masks with every
+             class of the training vocabulary (synonyms already reduced).
+    targets: (M,) class of every mask.
+    Only the P classes present in the batch take part (the batch's prompts):
+      mask -> text: cross-entropy of each mask over the P prompts;
+      text -> mask: for each prompt, a softmax over the M masks; the masks of that
+                    class are all positives (averaged), so several masks of one
+                    class are not each other's negatives.
+    Returns the mean of the two directions."""
+    present, t = torch.unique(targets, return_inverse=True)       # (P,), (M,) in [0, P)
+    sim = logits[:, present]                                       # (M, P)
+    loss_m2t = F.cross_entropy(sim, t)
+    pos = F.one_hot(t, present.numel()).to(sim.dtype)              # (M, P)
+    logp = sim.log_softmax(dim=0)                                  # over the masks, per prompt
+    loss_t2m = (-(logp * pos).sum(0) / pos.sum(0)).mean()
+    return 0.5 * (loss_m2t + loss_t2m)
+
+
 def text_standardization(concepts: torch.Tensor, rel_floor: float = 0.01) -> Tuple[torch.Tensor, torch.Tensor]:
     """Per-dimension mean and std of (N, D) text vectors, for MaskEmbedHead's
     frozen text space. The std is floored at rel_floor * its median, so that
