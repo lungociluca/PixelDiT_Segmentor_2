@@ -39,11 +39,14 @@ from detectron2.utils.logger import setup_logger
 from tabulate import tabulate
 
 from san import (
+    CaptionDatasetMapper,
     MaskFormerSemanticDatasetMapper,
     SemanticSegmentorWithTTA,
     add_san_config,
 )
 from san.data import build_detection_test_loader, build_detection_train_loader
+from san.data.build import get_detection_dataset_dicts
+from detectron2.data.samplers import TrainingSampler
 from san.utils import WandbWriter, setup_wandb
 from san.utils.amp import resolve_amp_dtype
 from san.utils.grad_accum_trainer import GradAccumTrainer
@@ -147,6 +150,20 @@ class Trainer(DefaultTrainer):
 
     @classmethod
     def build_train_loader(cls, cfg):
+        if cfg.MODEL.CONCEPT.CAPTIONS.ENABLED:
+            # Caption training: image-caption pairs instead of DATASETS.TRAIN
+            # (which still names the classifier's vocabulary).
+            dataset = get_detection_dataset_dicts(
+                [cfg.MODEL.CONCEPT.CAPTIONS.DATASET], filter_empty=False
+            )
+            return build_detection_train_loader(
+                dataset=dataset,
+                mapper=CaptionDatasetMapper(cfg),
+                sampler=TrainingSampler(len(dataset)),
+                total_batch_size=cfg.SOLVER.IMS_PER_BATCH,
+                aspect_ratio_grouping=False,
+                num_workers=cfg.DATALOADER.NUM_WORKERS,
+            )
         # resue maskformer dataset mapper
         if cfg.INPUT.DATASET_MAPPER_NAME == "mask_former_semantic":
             mapper = MaskFormerSemanticDatasetMapper(cfg, True)

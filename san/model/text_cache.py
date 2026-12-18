@@ -93,6 +93,55 @@ def load_class_cache(path: str, settings: dict, required: Dict[str, List[str]]
     return out
 
 
+CAPTION_REBUILD_HINT = (
+    "Rebuild it with: python tools/precompute_caption_embeddings.py --config-file <your caption config> "
+    "[same overrides as for training]"
+)
+
+
+def caption_cache_settings(clip_model: str, clip_pretrained: str) -> dict:
+    """What the caption embeddings must share with the class embeddings."""
+    return {"clip_model": str(clip_model), "clip_pretrained": str(clip_pretrained)}
+
+
+def save_caption_cache(path: str, settings: dict, source: str, ids: torch.Tensor, embs: torch.Tensor) -> None:
+    """Caption embeddings (N, D), stored float16, sorted by caption (annotation) id."""
+    ids = ids.detach().long().cpu()
+    order = ids.argsort()
+    ids = ids[order]
+    if ids.numel() > 1 and not bool((ids[1:] > ids[:-1]).all()):
+        raise ValueError("save_caption_cache: caption ids are not unique.")
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    torch.save(
+        {
+            "version": CACHE_VERSION,
+            "settings": settings,
+            "source": str(source),
+            "ids": ids,
+            "embs": embs.detach()[order].to(torch.float16).cpu(),
+        },
+        path,
+    )
+
+
+def load_caption_cache(path: str, settings: dict) -> Tuple[torch.Tensor, torch.Tensor, str]:
+    """(ids (N,) sorted, embs (N, D) float16, source annotation file) of a caption cache."""
+    if not path:
+        raise ValueError("MODEL.CONCEPT.CAPTIONS.CACHE is empty. " + CAPTION_REBUILD_HINT)
+    if not os.path.isfile(path):
+        raise FileNotFoundError(f"Caption-embedding cache {path!r} not found. " + CAPTION_REBUILD_HINT)
+    cache = _load(path)
+    if cache.get("version") != CACHE_VERSION:
+        raise ValueError(f"{path!r}: cache version {cache.get('version')} != {CACHE_VERSION}. " + CAPTION_REBUILD_HINT)
+    if cache.get("settings") != settings:
+        raise ValueError(
+            f"{path!r} was encoded with {cache.get('settings')}, but the class names use {settings} "
+            "(MASK_HEAD.CLIP_MODEL / CLIP_PRETRAINED): captions and classes must share one text encoder. "
+            + CAPTION_REBUILD_HINT
+        )
+    return cache["ids"], cache["embs"], cache.get("source", "")
+
+
 def save_prompt_cache(path: str, text_encoder_name: str, prompt: str, emb: torch.Tensor,
                       mask: torch.Tensor, tokens_count: int) -> None:
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)

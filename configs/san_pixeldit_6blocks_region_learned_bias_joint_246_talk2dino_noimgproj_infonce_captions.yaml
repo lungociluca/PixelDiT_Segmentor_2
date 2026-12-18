@@ -1,0 +1,55 @@
+# Talk2DINO-style caption training of the classifier, from a trained checkpoint.
+#
+# Starts from a model trained with the _BASE_ config (set _BASE_ to the config your
+# checkpoint was trained with) and trains psi, the Talk2DINO text projection, on
+# COCO Captions (train2017) as Talk2DINO does, instead of on class prompts:
+#   text:   CLIP ViT-B/16 encode_text(caption) -> psi -> unit vector (trained)
+#   image:  the side adapter's top-16 masks by objectness, each embedded exactly as
+#           at inference (region token after PixelDiT block 6, mask + learned bias);
+#           frozen. They replace Talk2DINO's per-head attention embeddings.
+#   match:  each image is represented by the mask its own caption matches best
+#           (Talk2DINO's max_score), compared with every caption of the batch.
+#   loss:   symmetric InfoNCE, fixed scale 1/0.07, 32 images per batch + a queue of
+#           the 96 previous ones as extra negatives (= Talk2DINO's batch of 128).
+# Frozen: PixelDiT, side adapter (masks, objectness, learned attention bias), and the
+# mask head's logit scale used at evaluation. Evaluation is unchanged.
+#
+# Data: $DETECTRON2_DATASETS/coco/train2017 and $DETECTRON2_DATASETS/coco_caps/captions_train2017.json
+#
+# 1. caption embeddings (once, ~0.6 GB, a few minutes on a GPU):
+#   python tools/precompute_caption_embeddings.py --config-file configs/san_pixeldit_6blocks_region_learned_bias_joint_246_talk2dino_noimgproj_infonce_captions.yaml
+# 2. train (MODEL.WEIGHTS = your trained checkpoint; the class / prompt caches of the
+#    _BASE_ config are reused as they are):
+#   python train_net.py --config-file configs/san_pixeldit_6blocks_region_learned_bias_joint_246_talk2dino_noimgproj_infonce_captions.yaml --num-gpus 1 OUTPUT_DIR output_6blocks_region_learned_joint_246_talk2dino_noimgproj_infonce_captions MODEL.WEIGHTS <your run>/model_final.pth
+# ablations:
+#   MODEL.CONCEPT.CAPTIONS.SELECT max                   (best mask per caption-image pair)
+#   MODEL.CONCEPT.CAPTIONS.CLASS_DISTILL_WEIGHT 1.0     (keep psi(class names) near the start)
+#   MODEL.CONCEPT.CAPTIONS.TRAIN_ATTN_BIAS True         (captions also train the learned bias)
+#   MODEL.CONCEPT.CAPTIONS.MIN_OBJECTNESS 0.5           (only confident masks as candidates)
+_BASE_: san_pixeldit_6blocks_region_learned_bias_joint_246_talk2dino_noimgproj_infonce.yaml
+MODEL:
+  CONCEPT:
+    CAPTIONS:
+      ENABLED: True
+      DATASET: "coco_2017_train_captions"
+      CACHE: "text_cache/clip_vitb16_coco_2017_train_captions.pt"
+      IMAGE_SIZE: 1024
+      CROP: "center"
+      TOP_K: 16
+      MIN_OBJECTNESS: 0.0
+      MIN_AREA: 1.0
+      SELECT: "own"
+      LOGIT_SCALE: 14.2857
+      LEARN_LOGIT_SCALE: False
+      QUEUE_SIZE: 96
+      LOSS_WEIGHT: 1.0
+      TRAIN_ATTN_BIAS: False
+      CLASS_DISTILL_WEIGHT: 0.0
+SOLVER:
+  IMS_PER_BATCH: 32
+  GRAD_ACCUM_STEPS: 1      # accumulation does not add negatives; QUEUE_SIZE does
+  BASE_LR: 0.0001          # Talk2DINO's learning rate
+  MAX_ITER: 4000           # ~1.1 epochs of COCO train2017 (118k images, one random caption each)
+  CHECKPOINT_PERIOD: 1000
+TEST:
+  EVAL_PERIOD: 1000

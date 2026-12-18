@@ -302,6 +302,59 @@ def add_san_config(cfg):
     # Diagnostic: ignore the masks and output the per-patch class probabilities as
     # the segmentation, to measure the concept scores on their own.
     cfg.MODEL.CONCEPT.PIXEL_BASELINE = False
+    # Caption training of the mask classifier's text side, as Talk2DINO trains
+    # psi on COCO Captions (san/model/caption_alignment.py). Training then reads
+    # image-caption pairs (CAPTIONS.DATASET) instead of DATASETS.TRAIN, and only
+    # the text projection (MASK_HEAD.TEXT_PROJ) is trained: PixelDiT, the side
+    # adapter (masks, objectness, learned attention bias) and the vision side of
+    # the mask head stay frozen. Per image, the side adapter's TOP_K masks (by
+    # objectness) are embedded exactly as at inference (region tokens / pooling)
+    # and play the role of Talk2DINO's attention heads: the caption is matched
+    # to one of them. Symmetric InfoNCE over the batch + QUEUE_SIZE past samples.
+    # Needs MASK_HEAD.ONLY, SHARED_PASS, TEXT_ENCODER "clip" and a trainable
+    # TEXT_PROJ. Evaluation is unchanged (DATASETS.TEST, class prompts), and
+    # DATASETS.TRAIN still names the vocabulary the classifier was built with.
+    cfg.MODEL.CONCEPT.CAPTIONS = CN()
+    cfg.MODEL.CONCEPT.CAPTIONS.ENABLED = False
+    # Registered image-caption dataset (san/data/datasets/register_coco_captions.py).
+    cfg.MODEL.CONCEPT.CAPTIONS.DATASET = "coco_2017_train_captions"
+    # CLIP encode_text of every caption of DATASET, precomputed with
+    # tools/precompute_caption_embeddings.py (same CLIP as MASK_HEAD.CLIP_MODEL /
+    # CLIP_PRETRAINED). Loaded at the first training step only.
+    cfg.MODEL.CONCEPT.CAPTIONS.CACHE = "text_cache/clip_vitb16_coco_2017_train_captions.pt"
+    # Images: shorter side resized to IMAGE_SIZE, then a square IMAGE_SIZE crop:
+    # "center" (Talk2DINO: resize + center crop, no augmentation) or "random".
+    cfg.MODEL.CONCEPT.CAPTIONS.IMAGE_SIZE = 1024
+    cfg.MODEL.CONCEPT.CAPTIONS.CROP = "center"
+    # Candidate masks per image: the TOP_K queries by objectness; those below
+    # MIN_OBJECTNESS or MIN_AREA (patches of the PixelDiT grid) are not
+    # candidates (the best one always is).
+    cfg.MODEL.CONCEPT.CAPTIONS.TOP_K = 16
+    cfg.MODEL.CONCEPT.CAPTIONS.MIN_OBJECTNESS = 0.0
+    cfg.MODEL.CONCEPT.CAPTIONS.MIN_AREA = 1.0
+    # "own": Talk2DINO's max_score, each image is represented by the candidate its
+    #        own caption matches best, for every caption of the batch.
+    # "max": each (caption, image) pair takes its best candidate.
+    cfg.MODEL.CONCEPT.CAPTIONS.SELECT = "own"
+    # Scale of the cosine similarities in the caption loss. Talk2DINO keeps it
+    # fixed at 1 / 0.07 (its logit_scale is not in the optimizer). The mask
+    # head's own LOGIT_SCALE, used at evaluation, is never changed by captions.
+    cfg.MODEL.CONCEPT.CAPTIONS.LOGIT_SCALE = 14.2857
+    cfg.MODEL.CONCEPT.CAPTIONS.LEARN_LOGIT_SCALE = False
+    # Past samples kept as extra negatives (the image side is frozen, so they stay
+    # exact; their captions go through the current psi). 0 = in-batch only.
+    # IMS_PER_BATCH + QUEUE_SIZE = Talk2DINO's 128 by default (32 + 96).
+    cfg.MODEL.CONCEPT.CAPTIONS.QUEUE_SIZE = 96
+    cfg.MODEL.CONCEPT.CAPTIONS.LOSS_WEIGHT = 1.0
+    # Also train the side adapter's learned attention-bias branch
+    # (REGION_TOKENS.BIAS "learned"/"mask+learned") with the caption loss. The
+    # queued image embeddings then go stale (they were made with older weights).
+    cfg.MODEL.CONCEPT.CAPTIONS.TRAIN_ATTN_BIAS = False
+    # > 0: keep the projected training class names (DATASETS.TRAIN vocabulary,
+    # without HOLDOUT_CLASSES) close to where they were at the first caption step,
+    # loss = weight * mean(1 - cos(psi(name), psi_start(name))). 0 = pure captions,
+    # as Talk2DINO. psi_start is saved in the checkpoints (resume keeps it).
+    cfg.MODEL.CONCEPT.CAPTIONS.CLASS_DISTILL_WEIGHT = 0.0
 
     # PixelDiT backbone
     cfg.MODEL.PIXELDIT = CN()

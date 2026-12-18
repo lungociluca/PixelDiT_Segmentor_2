@@ -1,4 +1,5 @@
 from typing import List
+import math
 
 import open_clip
 import torch
@@ -28,7 +29,15 @@ from .concept_classifier import (
     reduce_synonyms,
     text_standardization,
 )
-from .text_cache import anchor_vocab_key, class_cache_settings, load_class_cache, load_prompt_cache
+from .caption_alignment import CaptionQueue, caption_infonce, caption_similarities, select_caption_candidates
+from .text_cache import (
+    anchor_vocab_key,
+    caption_cache_settings,
+    class_cache_settings,
+    load_caption_cache,
+    load_class_cache,
+    load_prompt_cache,
+)
 from .criterion import SetCriterion
 from .matcher import HungarianMatcher
 from .side_adapter import build_side_adapter_network
@@ -275,6 +284,7 @@ class SAN(nn.Module):
         image_lora_alpha: float = 16.0,
         image_lora_grad_checkpoint: bool = True,
         oracle_mask_stats: bool = True,
+        captions: Optional[dict] = None,
     ):
         super().__init__()
         self.size_divisibility = 16
@@ -419,6 +429,8 @@ class SAN(nn.Module):
                 f"MODEL.CONCEPT.MASK_HEAD.TEXT_ENCODER must be 'pixeldit' or 'clip', got {mask_head_text_encoder!r}"
             )
         self.clip_text = concept_enabled and mask_head_text_encoder == "clip"
+        self.mask_head_clip_model = mask_head_clip_model
+        self.mask_head_clip_pretrained = mask_head_clip_pretrained
         if self.clip_text and not mask_head_only:
             raise ValueError(
                 "MODEL.CONCEPT.MASK_HEAD.TEXT_ENCODER 'clip' only feeds the mask head: concept attention runs "
@@ -719,6 +731,215 @@ class SAN(nn.Module):
                     hidden_size, self.concept_depth, rank=image_lora_rank, alpha=image_lora_alpha
                 )
 
+        self._setup_captions(captions or {}, train_dataset_names)
+
+    # ------------------------------------------------------------------ captions
+    def _setup_captions(self, cap: dict, train_dataset_names: List[str]):
+        """MODEL.CONCEPT.CAPTIONS: caption training of the mask head's text side
+        (see san/model/caption_alignment.py). Freezes everything but the text
+        projection (and, with TRAIN_ATTN_BIAS, the learned attention bias)."""
+        self.caption_train = bool(cap.get("enabled", False))
+        if not self.caption_train:
+            return
+        problems = []
+        if self.mask_head is None or not self.mask_head_only:
+            problems.append("MASK_HEAD.ENABLED and MASK_HEAD.ONLY")
+        if not self.shared_pass:
+            problems.append("SHARED_PASS")
+        if not self.clip_text:
+            problems.append("MASK_HEAD.TEXT_ENCODER 'clip' (captions are CLIP-encoded)")
+        if self.mask_head is not None and self.mask_head.text_proj is None:
+            problems.append("a trainable MASK_HEAD.TEXT_PROJ (not 'frozen')")
+        if problems:
+            raise ValueError("MODEL.CONCEPT.CAPTIONS.ENABLED needs " + ", ".join(problems) + ".")
+        self.caption_select = cap.get("select", "own")
+        if self.caption_select not in ("own", "max"):
+            raise ValueError(f"MODEL.CONCEPT.CAPTIONS.SELECT must be 'own' or 'max', got {self.caption_select!r}")
+        self.caption_top_k = int(cap.get("top_k", 16))
+        self.caption_min_objectness = float(cap.get("min_objectness", 0.0))
+        self.caption_min_area = float(cap.get("min_area", 1.0))
+        self.caption_loss_weight = float(cap.get("loss_weight", 1.0))
+        self.caption_cache_path = cap.get("cache", "")
+        self.caption_train_attn_bias = bool(cap.get("train_attn_bias", False))
+        if self.caption_train_attn_bias and not (self.region_tokens and "learned" in self.region_bias):
+            raise ValueError(
+                "MODEL.CONCEPT.CAPTIONS.TRAIN_ATTN_BIAS needs REGION_TOKENS.BIAS 'learned' or 'mask+learned'."
+            )
+        scale = float(cap.get("logit_scale", 1 / 0.07))
+        if scale <= 0:
+            raise ValueError(f"MODEL.CONCEPT.CAPTIONS.LOGIT_SCALE must be > 0, got {scale}")
+        if cap.get("learn_logit_scale", False):
+            self.caption_logit_scale = nn.Parameter(torch.tensor(math.log(scale)))
+        else:
+            self.register_buffer("caption_logit_scale", torch.tensor(math.log(scale)), persistent=False)
+        self._caption_queue = CaptionQueue(int(cap.get("queue_size", 0)))
+        self._caption_lookup = None  # (ids, embs), loaded at the first caption step
+
+        # Frozen: the side adapter (masks, objectness, learned bias) and the vision
+        # side of the mask head. Trained: psi (+ the attention-bias branch).
+        self.side_adapter_network.requires_grad_(False)
+        if self.caption_train_attn_bias:
+            self.side_adapter_network.mask_decoder.attn_mlp.requires_grad_(True)
+        self.mask_head.requires_grad_(False)
+        self.mask_head.text_proj.requires_grad_(True)
+
+        # Optional distillation of the training class names (CLASS_DISTILL_WEIGHT).
+        self.caption_distill_weight = float(cap.get("class_distill_weight", 0.0))
+        if self.caption_distill_weight < 0:
+            raise ValueError("MODEL.CONCEPT.CAPTIONS.CLASS_DISTILL_WEIGHT must be >= 0.")
+        if self.caption_distill_weight > 0:
+            names = []
+            for name in train_dataset_names:
+                embs = self.concept_embs[name]
+                if name in self.concept_train_vocab:
+                    keep, _ = self.concept_train_vocab[name]
+                    embs = embs[torch.isin(self.concept_variant_class[name], keep)]
+                names.append(embs.float())
+            concepts = torch.cat(names).to(local_config.device)
+            self.register_buffer("caption_distill_concepts", concepts, persistent=False)
+            # psi(class names) at the first caption step; persistent, so a resumed
+            # run keeps the starting point of the original run.
+            self.register_buffer("caption_class_ref", torch.zeros(concepts.shape[0], self.mask_head.embed_dim))
+            self.register_buffer("caption_class_ref_set", torch.zeros((), dtype=torch.bool))
+
+        trainable = sum(p.numel() for p in self.parameters() if p.requires_grad)
+        get_root_logger().info(
+            f"Caption training: top-{self.caption_top_k} masks per image as candidates "
+            f"(min objectness {self.caption_min_objectness}, min area {self.caption_min_area} patches), "
+            f"select '{self.caption_select}', logit scale {scale:.3f}"
+            f"{' (learned)' if isinstance(self.caption_logit_scale, nn.Parameter) else ' (fixed)'}, "
+            f"queue {self._caption_queue.size}, attention bias "
+            f"{'trained' if self.caption_train_attn_bias else 'frozen'}, class distillation "
+            f"{self.caption_distill_weight}; {trainable / 1e6:.2f}M trainable parameters"
+        )
+
+    def train(self, mode: bool = True):
+        super().train(mode)
+        if getattr(self, "caption_train", False) and mode:
+            # Frozen parts run as at inference (no drop path / dropout; the side
+            # adapter then returns its final output only).
+            self.side_adapter_network.eval()
+            self.mask_head.eval()
+        return self
+
+    def _caption_embeddings(self, caption_ids: List[int], device) -> torch.Tensor:
+        """(B, D) raw CLIP embeddings of the captions (before psi), float32."""
+        if self._caption_lookup is None:
+            ids, embs, source = load_caption_cache(
+                self.caption_cache_path,
+                caption_cache_settings(self.mask_head_clip_model, self.mask_head_clip_pretrained),
+            )
+            if embs.shape[-1] != self.concept_embs[self.default_dataset].shape[-1]:
+                raise ValueError(
+                    f"Caption embeddings are {embs.shape[-1]}-d, the class embeddings "
+                    f"{self.concept_embs[self.default_dataset].shape[-1]}-d."
+                )
+            self._caption_lookup = (ids, embs)
+            get_root_logger().info(
+                f"Caption cache {self.caption_cache_path}: {ids.numel()} captions from {source}"
+            )
+        ids, embs = self._caption_lookup
+        q = torch.as_tensor(caption_ids, dtype=torch.long)
+        pos = torch.searchsorted(ids, q).clamp(max=ids.numel() - 1)
+        missing = ids[pos] != q
+        if missing.any():
+            raise KeyError(
+                f"Captions {q[missing].tolist()[:5]} are not in {self.caption_cache_path!r}: it was made "
+                "from another annotation file than MODEL.CONCEPT.CAPTIONS.DATASET. Rebuild it with "
+                "tools/precompute_caption_embeddings.py."
+            )
+        return embs[pos].to(device=device, dtype=torch.float32)
+
+    def caption_train_forward(self, batched_inputs, images):
+        """One caption step: candidates from the frozen model, psi on the captions,
+        symmetric InfoNCE (+ queue). Returns the loss dict."""
+        dev = images.tensor.device
+        raw = self._caption_embeddings([x["caption_id"] for x in batched_inputs], dev)   # (B, Dt)
+        image_ids = torch.tensor([x["image_id"] for x in batched_inputs], dtype=torch.long, device=dev)
+        grad = torch.enable_grad() if self.caption_train_attn_bias else torch.no_grad()
+        with grad:
+            mask_logits, mask_preds, concept_out = self.call_model(images.tensor, self.default_dataset)
+            cands, valid, cand_obj = self._caption_candidates(images, mask_logits[-1], mask_preds[-1], concept_out)
+        with torch.autocast(dev.type, enabled=False):
+            return self._caption_loss(cands, valid, cand_obj, raw, image_ids)
+
+    def _caption_candidates(self, images, mask_logits, mask_preds, concept_out):
+        """Embeddings of every image's candidate masks, as the classifier sees them
+        at inference. Returns cands (B, K, D) unit-norm, valid (B, K), and the
+        objectness of every candidate (B, K)."""
+        h, w = concept_out["hw"]
+        m = mask_preds.float().detach()
+        if tuple(m.shape[-2:]) != (h, w):
+            m = F.interpolate(m, size=(h, w), mode="bilinear", align_corners=False)
+        m = m.sigmoid().flatten(2)                                        # (B, Q, P)
+        # Fraction of every patch inside the image (padding is not a region).
+        B = m.shape[0]
+        H, W = images.tensor.shape[-2:]
+        inside = torch.zeros(B, 1, H, W, device=m.device)
+        for i, (hh, ww) in enumerate(images.image_sizes):
+            inside[i, :, :hh, :ww] = 1.0
+        weights = m * F.adaptive_avg_pool2d(inside, (h, w)).flatten(1)[:, None]
+        obj = F.softmax(mask_logits.float().detach(), dim=-1)[..., :-1].sum(-1)   # (B, Q)
+        idx, valid = select_caption_candidates(
+            weights, obj, self.caption_top_k, self.caption_min_objectness, self.caption_min_area
+        )
+        cands = []
+        for i in range(B):
+            wi = weights[i, idx[i]]
+            if self.region_tokens:
+                tokens = self._region_token_states(concept_out, i, wi, query_idx=idx[i])
+                with torch.autocast(m.device.type, enabled=False):
+                    cands.append(self.mask_head.token_embeddings(tokens))
+            else:
+                feats = {k: v[i] for k, v in concept_out["features"].items()}
+                with torch.autocast(m.device.type, enabled=False):
+                    cands.append(self.mask_head.mask_embeddings(feats, wi))
+        return torch.stack(cands).float(), valid, obj.gather(1, idx)
+
+    def _caption_loss(self, cands, valid, cand_obj, raw, image_ids):
+        b = cands.shape[0]
+        queued = self._caption_queue.get()
+        if queued is not None:
+            q_cands, q_valid, q_raw, q_ids = queued
+            all_cands = torch.cat([cands, q_cands])
+            all_valid = torch.cat([valid, q_valid])
+            all_raw = torch.cat([raw, q_raw])
+            all_ids = torch.cat([image_ids, q_ids])
+        else:
+            all_cands, all_valid, all_raw, all_ids = cands, valid, raw, image_ids
+        text = self.mask_head.text_embeddings(all_raw)                    # (N, D), through psi
+        sims, pick = caption_similarities(text, all_cands, all_valid, self.caption_select, own_text=text)
+        scale = self.caption_logit_scale.exp().clamp(max=100.0)
+        loss, acc = caption_infonce(sims, b, all_ids, scale)
+        self._caption_queue.push(cands, valid, raw, image_ids)
+
+        losses = {"loss_caption": self.caption_loss_weight * loss}
+        if self.caption_distill_weight > 0:
+            cur = self.mask_head.text_embeddings(self.caption_distill_concepts)
+            if not bool(self.caption_class_ref_set):
+                self.caption_class_ref.copy_(cur.detach())
+                self.caption_class_ref_set.fill_(True)
+            distill = (1.0 - (cur * self.caption_class_ref).sum(-1)).mean()
+            losses["loss_caption_class_distill"] = self.caption_distill_weight * distill
+        losses.update(self._text_anchor_loss())
+        try:
+            from detectron2.utils.events import get_event_storage
+
+            storage = get_event_storage()
+            storage.put_scalar("caption_t2i_acc", acc["t2i_acc"])
+            storage.put_scalar("caption_i2t_acc", acc["i2t_acc"])
+            storage.put_scalar("caption_negatives", float(sims.shape[0] - 1))
+            storage.put_scalar("caption_candidates", valid.float().sum(-1).mean().item())
+            storage.put_scalar("caption_logit_scale", scale.item())
+            if pick is not None:
+                storage.put_scalar(
+                    "caption_pick_objectness", cand_obj.gather(1, pick[:b, None]).mean().item()
+                )
+                storage.put_scalar("caption_pick_rank", pick[:b].float().mean().item())
+        except AssertionError:
+            pass  # no event storage outside a trainer
+        return losses
+
     @classmethod
     def from_config(cls, cfg):
         ## copied from maskformer2
@@ -833,6 +1054,20 @@ class SAN(nn.Module):
             "image_lora_alpha": cfg.MODEL.CONCEPT.IMAGE_LORA.ALPHA,
             "image_lora_grad_checkpoint": cfg.MODEL.CONCEPT.IMAGE_LORA.GRAD_CHECKPOINT,
             "oracle_mask_stats": cfg.MODEL.SAN.ORACLE_CLASSES.MASK_STATS,
+            "captions": {
+                "enabled": cfg.MODEL.CONCEPT.CAPTIONS.ENABLED,
+                "cache": cfg.MODEL.CONCEPT.CAPTIONS.CACHE,
+                "top_k": cfg.MODEL.CONCEPT.CAPTIONS.TOP_K,
+                "min_objectness": cfg.MODEL.CONCEPT.CAPTIONS.MIN_OBJECTNESS,
+                "min_area": cfg.MODEL.CONCEPT.CAPTIONS.MIN_AREA,
+                "select": cfg.MODEL.CONCEPT.CAPTIONS.SELECT,
+                "logit_scale": cfg.MODEL.CONCEPT.CAPTIONS.LOGIT_SCALE,
+                "learn_logit_scale": cfg.MODEL.CONCEPT.CAPTIONS.LEARN_LOGIT_SCALE,
+                "queue_size": cfg.MODEL.CONCEPT.CAPTIONS.QUEUE_SIZE,
+                "loss_weight": cfg.MODEL.CONCEPT.CAPTIONS.LOSS_WEIGHT,
+                "train_attn_bias": cfg.MODEL.CONCEPT.CAPTIONS.TRAIN_ATTN_BIAS,
+                "class_distill_weight": cfg.MODEL.CONCEPT.CAPTIONS.CLASS_DISTILL_WEIGHT,
+            },
         }
     
     def embed_condition(self, prompts, with_chi_window=False):
@@ -1302,6 +1537,8 @@ class SAN(nn.Module):
         )
         images_tensor = images.tensor
 
+        if self.training and getattr(self, "caption_train", False):
+            return self.caption_train_forward(batched_inputs, images)
         dataset_name = self._dataset_name(batched_inputs)
         if self.concept_gt_masks and not self.training:
             return self.gt_mask_inference(batched_inputs, images, dataset_name)
