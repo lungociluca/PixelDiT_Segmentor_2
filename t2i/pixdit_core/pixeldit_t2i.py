@@ -207,6 +207,11 @@ class MMDiTJointAttention(nn.Module):
 
         k = torch.cat([ky, kx, kr], dim=2)
         v = torch.cat([vy, vx, vr], dim=2)
+        if mask.requires_grad and not (qr.requires_grad or k.requires_grad or v.requires_grad):
+            # PyTorch's memory-efficient SDPA saves the logsumexp only when q/k/v need
+            # a gradient, so a gradient into attn_mask alone (CAPTIONS.TRAIN_ATTN_BIAS,
+            # first region block) fails in backward with "LSE is not correctly aligned".
+            qr = qr.detach().requires_grad_(True)
         out = F.scaled_dot_product_attention(qr, k.to(qr.dtype), v.to(qr.dtype), attn_mask=mask)
         out = out.transpose(1, 2).reshape(B, Nr, C)
         return self.proj_drop_x(self.proj_x(out))
