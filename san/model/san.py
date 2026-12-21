@@ -357,11 +357,15 @@ class SAN(nn.Module):
         self.concept_layers = sorted(set(int(k) for k in (concept_layers or [])))
         self.concept_weight_by_objectness = concept_weight_by_objectness
         self.concept_pixel_baseline = concept_pixel_baseline
-        if concept_enabled and oracle_classes:
+        if concept_enabled and oracle_classes and not mask_head_only:
             raise ValueError(
                 "MODEL.CONCEPT.ENABLED and MODEL.SAN.ORACLE_CLASSES.ENABLED both label the "
                 "masks at inference; enable only one of them."
             )
+        # With MASK_HEAD.ONLY the concept modules stay built (so SHARED_PASS / region
+        # tokens keep feeding the side adapter exactly as in training), but at
+        # inference the oracle replaces the mask head's classes: mask-only evaluation.
+        self.oracle_overrides_concepts = bool(concept_enabled and oracle_classes)
         if concept_enabled and not mask_head_only and (not self.concept_layers or self.concept_layers[0] < 1):
             raise ValueError(
                 f"MODEL.CONCEPT.LAYERS must list PixelDiT blocks >= 1, got {concept_layers}"
@@ -1591,7 +1595,7 @@ class SAN(nn.Module):
             mask_logits = mask_logits[-1]
             # Inference
             concept_cls = concept_pixels = None
-            if self.concept_enabled:
+            if self.concept_enabled and not self.oracle_overrides_concepts:
                 if dataset_name not in self.concept_embs:
                     raise KeyError(f"No concept embeddings for '{dataset_name}'.")
                 with torch.autocast(images_tensor.device.type, enabled=False):
