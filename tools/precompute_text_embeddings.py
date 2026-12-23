@@ -14,7 +14,7 @@ is loaded while training or evaluating.
 Run it with the config and the overrides you train / evaluate with:
 
     python tools/precompute_text_embeddings.py \
-        --config-file configs/san_pixeldit_6blocks_region_learned_bias_joint_246_talk2dino.yaml
+        --config-file configs/talk2dino_stage2_captions.yaml
     # more evaluation vocabularies:
     python tools/precompute_text_embeddings.py --config-file <same> \
         DATASETS.TEST "('pcontext_sem_seg_val','ade20k_full_sem_seg_val')"
@@ -37,6 +37,7 @@ from san.model.concept_classifier import encode_concepts_sentence, load_vocabula
 from san.model.text_cache import (  # noqa: E402
     anchor_vocab_key,
     class_cache_settings,
+    load_clip_text_encoder,
     save_class_cache,
     save_prompt_cache,
 )
@@ -56,8 +57,6 @@ def build_cfg(args):
 
 @torch.no_grad()
 def precompute_classes(cfg, device):
-    import open_clip
-
     from san.model.san import get_dataset_labels
 
     mh = cfg.MODEL.CONCEPT.MASK_HEAD
@@ -72,17 +71,7 @@ def precompute_classes(cfg, device):
         vocabs[anchor_vocab_key(mh.TEXT_ANCHOR_VOCAB)] = load_vocabulary(mh.TEXT_ANCHOR_VOCAB)
 
     logger.info(f"Loading CLIP {mh.CLIP_MODEL} / {mh.CLIP_PRETRAINED} on {device}")
-    # OpenAI CLIP uses QuickGELU. open_clip 2.16 (requirements.txt) builds "openai"
-    # weights with it anyway; newer versions build "ViT-B-16" with GELU unless forced.
-    model, _, _ = open_clip.create_model_and_transforms(
-        mh.CLIP_MODEL, pretrained=mh.CLIP_PRETRAINED,
-        force_quick_gelu=mh.CLIP_PRETRAINED.lower() == "openai",
-    )
-    model = model.to(device).eval()
-    tokenizer = open_clip.get_tokenizer(mh.CLIP_MODEL)
-
-    def encode(prompts):
-        return model.encode_text(tokenizer(prompts).to(device))
+    encode, _ = load_clip_text_encoder(mh.CLIP_MODEL, mh.CLIP_PRETRAINED, device)
 
     out = {}
     for key, names in vocabs.items():

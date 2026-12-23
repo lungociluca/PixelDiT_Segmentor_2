@@ -215,6 +215,44 @@ def in_batch_infonce(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tenso
     return 0.5 * (loss_m2t + loss_t2m)
 
 
+def caption_mil_scores(txt: torch.Tensor, regions: torch.Tensor, valid: torch.Tensor,
+                       pool: str = "max", tau: float = 0.1) -> torch.Tensor:
+    """Caption-to-image similarities for weakly supervised (caption) training.
+
+    Talk2DINO grounds a caption by scoring it against one embedding per CLS
+    attention head and keeping the best head. Here the candidate regions of an
+    image are its class-agnostic masks (+ optionally the whole image).
+
+    txt:     (T, D) unit-norm caption embeddings.
+    regions: (B, M, D) unit-norm candidate-region embeddings of B images.
+    valid:   (B, M) bool, the candidates that take part (every image needs >= 1).
+    pool:    "max": best candidate (Talk2DINO's head selection);
+             "lse": tau * log(mean(exp(s / tau))) over the valid candidates, a
+                    soft maximum that tends to the max as tau -> 0 and to the
+                    mean as tau -> inf.
+    Returns (T, B) cosine-scale similarities."""
+    if not bool(valid.any(-1).all()):
+        raise ValueError("caption_mil_scores: every image needs at least one valid candidate region.")
+    s = torch.einsum("td,bmd->tbm", txt.float(), regions.float())
+    s = s.masked_fill(~valid[None], float("-inf"))
+    if pool == "max":
+        return s.amax(-1)
+    if pool == "lse":
+        if tau <= 0:
+            raise ValueError(f"caption_mil_scores: tau must be > 0, got {tau}")
+        n = valid.sum(-1).to(s.dtype)                                    # (B,)
+        return tau * (torch.logsumexp(s / tau, dim=-1) - n.log()[None])
+    raise ValueError(f"caption_mil_scores: pool must be 'max' or 'lse', got {pool!r}")
+
+
+def symmetric_infonce(logits: torch.Tensor) -> torch.Tensor:
+    """CLIP / Talk2DINO contrastive loss on a (B, B) caption x image logit matrix
+    whose diagonal holds the matching pairs: mean of caption->image and
+    image->caption cross-entropies."""
+    t = torch.arange(logits.shape[0], device=logits.device)
+    return 0.5 * (F.cross_entropy(logits, t) + F.cross_entropy(logits.t(), t))
+
+
 def text_standardization(concepts: torch.Tensor, rel_floor: float = 0.01) -> Tuple[torch.Tensor, torch.Tensor]:
     """Per-dimension mean and std of (N, D) text vectors, for MaskEmbedHead's
     frozen text space. The std is floored at rel_floor * its median, so that
@@ -432,9 +470,12 @@ class MaskEmbedHead(nn.Module):
       - "none": no trainable vision-side parameters, as in Talk2DINO: the
         PixelDiT tokens themselves are the embeddings (only L2-normalised for
         the cosine), so embed_dim = feat_dim and the text side maps into them.
-      - "norm": as "none", after a LayerNorm without learned parameters
-        (DINOv2's x_norm_patchtokens are LayerNorm outputs; the PixelDiT
-        residual stream is not normalised).
+      - "norm": as "none", but every patch token goes through a LayerNorm
+        without learned parameters *before* it is pooled over a mask, as
+        Talk2DINO pools DINOv2's x_norm_patchtokens (normalised per patch).
+        Pooling first would let a few high-norm patches of the un-normalised
+        PixelDiT residual stream dominate a mask's mean. Region tokens (single
+        tokens) are normalised as they are.
     """
 
     def __init__(
@@ -525,20 +566,35 @@ class MaskEmbedHead(nn.Module):
             persistent=False,
         )
 
-    def mask_embeddings(self, features: Dict[int, torch.Tensor], weights: torch.Tensor) -> torch.Tensor:
-        """features: {layer: (P, C)} of one image, weights: (Q, P) mask weights
-        on the patch grid -> (Q, embed_dim) unit-norm mask embeddings."""
+    def patch_tokens(self, features: Dict[int, torch.Tensor]) -> Dict[int, torch.Tensor]:
+        """{layer: (P, C)} image tokens -> the same, each patch layer-normalised
+        (no learned parameters) with image_proj "norm", unchanged otherwise."""
+        if self.image_proj != "norm":
+            return {k: v.float() for k, v in features.items()}
+        return {k: F.layer_norm(v.float(), v.shape[-1:]) for k, v in features.items()}
+
+    def pooled_tokens(self, features: Dict[int, torch.Tensor], weights: torch.Tensor) -> Dict[int, torch.Tensor]:
+        """features: {layer: (P, C)} of one image, weights: (Q, P) mask weights on
+        the patch grid -> {layer: (Q, C)} mask-weighted means of patch_tokens():
+        what token_embeddings(..., prenormed=True) turns into mask embeddings."""
         layers = sorted(features)
         assert len(layers) == self.num_layers, (layers, self.num_layers)
         weights = weights.float()
         area = weights.sum(-1, keepdim=True).clamp(min=1e-6)
-        # Pool first (cheap: Q x C instead of P x C), then normalise.
-        return self.token_embeddings({k: (weights @ features[k].float()) / area for k in layers})
+        feats = self.patch_tokens(features)
+        return {k: (weights @ feats[k]) / area for k in layers}
 
-    def token_embeddings(self, tokens: Dict[int, torch.Tensor]) -> torch.Tensor:
+    def mask_embeddings(self, features: Dict[int, torch.Tensor], weights: torch.Tensor) -> torch.Tensor:
+        """features: {layer: (P, C)} of one image, weights: (Q, P) mask weights
+        on the patch grid -> (Q, embed_dim) unit-norm mask embeddings."""
+        return self.token_embeddings(self.pooled_tokens(features, weights), prenormed=True)
+
+    def token_embeddings(self, tokens: Dict[int, torch.Tensor], prenormed: bool = False) -> torch.Tensor:
         """tokens: {layer: (Q, C)} one feature vector per mask and layer (pooled
         image tokens, or SAN-style region-token states) -> (Q, embed_dim)
-        unit-norm mask embeddings."""
+        unit-norm mask embeddings. prenormed: the tokens come from
+        pooled_tokens() / patch_tokens(), so image_proj "norm" was already
+        applied per patch (it is applied to the tokens themselves otherwise)."""
         layers = sorted(tokens)
         assert len(layers) == self.num_layers, (layers, self.num_layers)
         w = self.layer_logits.softmax(0)
@@ -547,7 +603,7 @@ class MaskEmbedHead(nn.Module):
             t = tokens[k].float()
             if self.image_proj == "mlp":
                 t = self.layer_norms[j](t)
-            elif self.image_proj == "norm":
+            elif self.image_proj == "norm" and not prenormed:
                 t = F.layer_norm(t, t.shape[-1:])  # no learned scale / shift
             pooled = pooled + w[j] * t
         if self.img_mlp is not None:
@@ -580,15 +636,36 @@ class MaskEmbedHead(nn.Module):
         off = ~torch.eye(c.shape[0], dtype=torch.bool, device=c.device)
         return F.mse_loss((proj @ proj.t())[off], (ref @ ref.t())[off])
 
-    def logits(self, features, weights, concepts, variant_class, num_classes, reduce="max", tokens=None):
+    def logits(self, features, weights, concepts, variant_class, num_classes, reduce="max", tokens=None,
+               prenormed=False):
         """-> (Q, K) class logits of the masks (synonyms combined per class).
-        tokens: {layer: (Q, C)} region-token states to embed instead of pooling
-        `features` with `weights` (both ignored then)."""
-        img = self.token_embeddings(tokens) if tokens is not None else self.mask_embeddings(features, weights)
+        tokens: {layer: (Q, C)} tokens to embed instead of pooling `features`
+        with `weights` (both ignored then): region-token states, or the output of
+        pooled_tokens() with prenormed=True."""
+        if tokens is not None:
+            img = self.token_embeddings(tokens, prenormed=prenormed)
+        else:
+            img = self.mask_embeddings(features, weights)
+        return self.class_logits(img, concepts, variant_class, num_classes, reduce)
+
+    def class_logits(self, img, concepts, variant_class, num_classes, reduce="max"):
+        """(Q, embed_dim) unit-norm embeddings -> (Q, K) scaled class logits."""
         txt = self.text_embeddings(concepts)
         s = img @ txt.t()  # (Q, N)
         s = reduce_synonyms(s, variant_class, num_classes, reduce)
         return s * self.logit_scale.exp().clamp(max=100.0)
+
+    def dense_logits(self, features, concepts, variant_class, num_classes, reduce="max", chunk=4096):
+        """Talk2DINO's own inference, without masks: every patch token (embedded
+        exactly as a one-patch mask would be) against the class names.
+        features: {layer: (P, C)} of one image -> (P, K) class logits."""
+        feats = self.patch_tokens(features)
+        P = next(iter(feats.values())).shape[0]
+        out = []
+        for a in range(0, P, chunk):
+            img = self.token_embeddings({k: v[a:a + chunk] for k, v in feats.items()}, prenormed=True)
+            out.append(self.class_logits(img, concepts, variant_class, num_classes, reduce))
+        return torch.cat(out)
 
 
 def ensemble_probs(concept_probs: torch.Tensor, head_logits: torch.Tensor, alpha: float) -> torch.Tensor:

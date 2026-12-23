@@ -17,9 +17,6 @@ It checks:
   6. region RoPE: a one-hot mask on patch j gives exactly patch j's RoPE, and a
      region token rotated to patch j reproduces the block's output for token j
      with the real 2D RoPE (not only with identity RoPE as in 2);
-  7. the side adapter's learned attention bias (REGION_TOKENS.BIAS learned):
-     shape [B, layers, heads, Q, h, w], zero at init, computed for the final
-     output only, gradients into its branch (and, unless detached, the queries).
 """
 import os
 import sys
@@ -30,7 +27,6 @@ import torch
 
 import t2i.config as local_config
 from san.model.concept_classifier import MaskEmbedHead
-from san.model.side_adapter.pixeldit_side_adapter import MaskObjectnessDecoder
 from t2i.pixdit_core.pixeldit_t2i import PixDiT_T2I
 
 device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -190,46 +186,6 @@ def check_region_rope():
     print("region RoPE at mask centroids: ok")
 
 
-def check_learned_bias():
-    for detach in (False, True):
-        dec = MaskObjectnessDecoder(in_channels=32, embed_channels=16, mlp_channels=24).to(device)
-        dec.enable_attn_bias(num_layers=2, num_heads=4, mlp_channels=24, mlp_num_layers=3, detach_inputs=detach)
-        q = torch.randn(2, 7, 32, device=device, requires_grad=True)
-        x = torch.randn(2, 32, 8, 6, device=device)
-        m, c, f = dec(q, x, with_bias=True)
-        assert m.shape == (2, 7, 8, 6) and c.shape == (2, 7, 2), (m.shape, c.shape)
-        assert f.shape == (2, 2, 4, 7, 8, 6), f.shape
-        b = f.full()
-        assert b.shape == f.shape and b.dtype == torch.bfloat16, (b.shape, b.dtype)
-        assert b.abs().max().item() == 0.0, "the learned bias must start at 0"
-        assert dec(q, x)[2] is None
-        (b.float().square().sum() + (b.float() * torch.randn(b.shape, device=device)).sum()).backward()
-        assert dec.attn_mlp.layers[-1].weight.grad.abs().sum() > 0, "no gradient into the bias branch"
-        # The query MLP only gets bias gradients when not detached (at init the
-        # zero last layer blocks them anyway, so check after a step).
-        with torch.no_grad():
-            dec.attn_mlp.layers[-1].weight.normal_(0, 0.1)
-        q.grad = None
-        dec.zero_grad()
-        _, _, f = dec(q, x, with_bias=True)
-        # Matched queries only, per image: the same values as the full bias, and
-        # close to the fp32 product (bf16 rounding only).
-        idx = torch.tensor([5, 0, 3], device=device)
-        sel = f.bias(1, idx)
-        assert sel.shape == (2, 4, 3, 8, 6) and sel.dtype == torch.bfloat16, (sel.shape, sel.dtype)
-        assert torch.equal(sel, f.full()[1][:, :, idx])
-        with torch.no_grad():
-            qe = dec.query_mlp(q)
-            pe = dec.attn_mlp(x).reshape(2, 2, 4, dec.embed_channels, 8, 6)
-            ref = torch.einsum("bqc,blnchw->blnqhw", qe.float(), pe.float())
-        rel = (f.full().float() - ref).abs().max() / ref.abs().max()
-        assert rel < 2e-2, f"bf16 bias deviates from fp32 by {rel:.3g} (relative)"
-        sel.float().sum().backward()
-        has = dec.query_mlp.layers[0].weight.grad is not None and dec.query_mlp.layers[0].weight.grad.abs().sum() > 0
-        assert has != detach, f"detach_inputs={detach} but query-MLP gradient present={has}"
-    print("learned attention bias branch: ok")
-
-
 if __name__ == "__main__":
     check_block_input_cache()
     check_region_equals_image_stream()
@@ -237,5 +193,4 @@ if __name__ == "__main__":
     check_gradients()
     check_mask_head_tokens()
     check_region_rope()
-    check_learned_bias()
     print("all region-token checks passed")

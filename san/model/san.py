@@ -264,6 +264,8 @@ class SAN(nn.Module):
         mask_head_loss: str = "ce",
         mask_head_ensemble_alpha: float = 0.5,
         mask_head_only: bool = False,
+        mask_head_dense_baseline: bool = False,
+        mask_head_caption_trained: bool = False,
         shared_pass: bool = False,
         region_tokens: bool = False,
         region_start_block: int = 4,
@@ -305,14 +307,26 @@ class SAN(nn.Module):
                 raise ValueError("MODEL.CONCEPT.PIXEL_BASELINE needs the concept classifier (MASK_HEAD.ONLY False).")
             concept_layers = []
         # SHARED_PASS: one PixelDiT pass at CONCEPT.TIMESTEP feeds both the side
-        # adapter and the mask head.
-        if shared_pass and not mask_head_only:
+        # adapter and the mask head. Without concepts (stage 1: class-agnostic masks
+        # only) it is the side adapter's pass, noised to CONCEPT.TIMESTEP, so the
+        # masks are trained on the features the stage-2 classifier reads.
+        if shared_pass and concept_enabled and not mask_head_only:
             raise ValueError("MODEL.CONCEPT.SHARED_PASS needs MODEL.CONCEPT.MASK_HEAD.ONLY.")
         if shared_pass and image_lora:
             raise ValueError(
                 "MODEL.CONCEPT.SHARED_PASS: IMAGE_LORA would change the side adapter's features too; disable it."
             )
         self.shared_pass = shared_pass
+        # Stage 2 (captions): psi is trained outside train_net.py.
+        self.mask_head_caption_trained = mask_head_caption_trained
+        if mask_head_dense_baseline:
+            if not mask_head_only:
+                raise ValueError("MODEL.CONCEPT.MASK_HEAD.DENSE_BASELINE needs MODEL.CONCEPT.MASK_HEAD.ONLY.")
+            if region_tokens:
+                raise ValueError(
+                    "MODEL.CONCEPT.MASK_HEAD.DENSE_BASELINE classifies patch tokens; region tokens need masks."
+                )
+        self.mask_head_dense_baseline = mask_head_dense_baseline
         # REGION_TOKENS: SAN-style mask tokens through the last PixelDiT blocks.
         if region_tokens:
             if not mask_head_only:
@@ -321,17 +335,10 @@ class SAN(nn.Module):
                 raise ValueError(
                     "MODEL.CONCEPT.REGION_TOKENS runs the frozen blocks without IMAGE_LORA; disable it."
                 )
-            if region_bias not in ("mask", "learned", "mask+learned"):
+            if region_bias != "mask":
                 raise ValueError(
-                    "MODEL.CONCEPT.REGION_TOKENS.BIAS must be 'mask', 'learned' or 'mask+learned', "
-                    f"got {region_bias!r}"
-                )
-            if "learned" in region_bias and (
-                concept_gt_masks or concept_train_mode != "joint" or not shared_pass
-            ):
-                raise ValueError(
-                    "MODEL.CONCEPT.REGION_TOKENS.BIAS 'learned' comes from the side adapter's queries: it "
-                    "needs predicted masks (GT_MASKS False, LORA.TRAIN_MODE joint) and SHARED_PASS."
+                    "MODEL.CONCEPT.REGION_TOKENS.BIAS must be 'mask' (the side adapter's learned "
+                    f"attention-bias branch was removed), got {region_bias!r}"
                 )
             if region_rope not in ("centroid", "none"):
                 raise ValueError(
@@ -657,14 +664,6 @@ class SAN(nn.Module):
             side_adapter_cfg,
             {k: ShapeSpec(channels=hidden_size) for k in self.feature_layers},
         )
-        if region_tokens and "learned" in region_bias:
-            # SAN attention-bias branch: one bias per region-token block and
-            # PixelDiT head. With DETACH_MASKS it trains only itself.
-            self.side_adapter_network.enable_attn_bias(
-                num_layers=len(self.region_blocks),
-                num_heads=self.model.core.num_groups,
-                detach_inputs=concept_detach_masks,
-            )
 
         if self.cls_trainable:
             # Trainable concept path. With TRAIN_MODE "gt_masks", training optimises
@@ -826,6 +825,8 @@ class SAN(nn.Module):
             "mask_head_loss": cfg.MODEL.CONCEPT.MASK_HEAD.LOSS,
             "mask_head_ensemble_alpha": cfg.MODEL.CONCEPT.MASK_HEAD.ENSEMBLE_ALPHA,
             "mask_head_only": cfg.MODEL.CONCEPT.MASK_HEAD.ONLY,
+            "mask_head_dense_baseline": cfg.MODEL.CONCEPT.MASK_HEAD.DENSE_BASELINE,
+            "mask_head_caption_trained": cfg.MODEL.CONCEPT.MASK_HEAD.CAPTION_TRAINED,
             "shared_pass": cfg.MODEL.CONCEPT.SHARED_PASS,
             "region_tokens": cfg.MODEL.CONCEPT.REGION_TOKENS.ENABLED,
             "region_start_block": cfg.MODEL.CONCEPT.REGION_TOKENS.START_BLOCK,
@@ -985,21 +986,60 @@ class SAN(nn.Module):
         concepts = self.concept_embs[dataset_name]
         if sel is not None:
             concepts = concepts[sel]
-        tokens = self._region_token_states(concept_out, i, weights, query_idx) if self.region_tokens else None
-        feats = {k: v[i] for k, v in concept_out["features"].items()}
+        tokens = self.mask_head_tokens(concept_out, i, weights, query_idx)
         with torch.autocast(weights.device.type, enabled=False):
             return self.mask_head.logits(
-                feats, weights, concepts, variant_class, num_classes, self.concept_synonym_reduce,
-                tokens=tokens,
+                None, None, concepts, variant_class, num_classes, self.concept_synonym_reduce,
+                tokens=tokens, prenormed=not self.region_tokens,
             )
+
+    def mask_head_tokens(self, concept_out, i, weights, query_idx=None):
+        """{layer: (S, C)} what the mask head embeds for the masks `weights`
+        (S, h*w) of image i, before its layer combination: the region-token
+        states (REGION_TOKENS), or the mask-weighted means of the image tokens,
+        each patch layer-normalised first with IMAGE_PROJ "norm" (prenormed).
+        tools/cache_mask_embeddings.py caches exactly these for the caption
+        training (stage 2), so training and inference embed masks the same way."""
+        if self.region_tokens:
+            return self._region_token_states(concept_out, i, weights, query_idx)
+        feats = {k: v[i] for k, v in concept_out["features"].items()}
+        with torch.autocast(weights.device.type, enabled=False):
+            return self.mask_head.pooled_tokens(feats, weights)
+
+    def mask_head_weights(self, mask_preds, hw):
+        """(B, Q, hm, wm) mask logits -> (B, Q, h*w) mask weights on the PixelDiT
+        patch grid, as the mask head pools them at inference."""
+        m = mask_preds.float()
+        if tuple(m.shape[-2:]) != tuple(hw):
+            m = F.interpolate(m, size=tuple(hw), mode="bilinear", align_corners=False)
+        m = m.sigmoid().flatten(2)
+        if self.concept_classifier is not None and self.concept_classifier.binarize_masks:
+            m = (m > self.concept_classifier.mask_threshold).float()
+        return m
+
+    @torch.no_grad()
+    def _dense_head_probs(self, concept_out, dataset_name):
+        """MASK_HEAD.DENSE_BASELINE: (B, K, h, w) class probabilities of every
+        patch from the mask head alone, no masks (Talk2DINO's inference)."""
+        _, variant_class, num_classes = self._concept_variants(dataset_name)
+        concepts = self.concept_embs[dataset_name]
+        h, w = concept_out["hw"]
+        out = []
+        with torch.autocast(concepts.device.type, enabled=False):
+            for i in range(next(iter(concept_out["features"].values())).shape[0]):
+                feats = {k: v[i] for k, v in concept_out["features"].items()}
+                logits = self.mask_head.dense_logits(
+                    feats, concepts, variant_class, num_classes, self.concept_synonym_reduce
+                )
+                out.append(logits.softmax(-1).t().reshape(num_classes, h, w))
+        return torch.stack(out)
 
     def _region_token_states(self, concept_out, i, weights, query_idx=None):
         """REGION_TOKENS: one token per mask of image i, run through the PixelDiT
         blocks self.region_blocks with the frozen image-stream weights and an
         attention bias from its mask. weights: (S, h*w) mask weights in [0, 1] on
         the patch grid (sigmoid of the predicted masks, or GT patch coverage).
-        query_idx: (S,) side-adapter queries of these masks (None = all queries);
-        used by the learned bias (REGION_TOKENS.BIAS learned / mask+learned).
+        query_idx: unused (kept for the callers' signature).
         Returns {block: (S, C)} token states after the MASK_HEAD.LAYERS blocks."""
         inputs, ctx = concept_out["block_inputs"], concept_out["block_ctx"]
         if inputs is None or ctx is None:
@@ -1019,38 +1059,8 @@ class SAN(nn.Module):
         x0 = inputs[self.region_blocks[0]][0][i].float()                       # (h*w, C)
         r = ((w @ x0) / w.sum(-1, keepdim=True).clamp(min=1e-6))[None]          # (1, S, C)
         # Mask bias on the image keys, shared by all heads: (1, 1, S, h*w).
-        mask_bias = None
-        if "mask" in self.region_bias:
-            mask_bias = torch.log(w.clamp(min=1e-12)).clamp(min=-self.region_bias_clamp)[None, None]
-        # Learned bias from the side adapter: (layers, heads, S, h*w) bf16, one per
-        # block. Built here from its factors for this image's S queries only.
-        learned = None
-        if "learned" in self.region_bias:
-            ab = concept_out.get("attn_bias")
-            if ab is None:
-                raise RuntimeError(
-                    "REGION_TOKENS.BIAS 'learned' needs the side adapter's attention bias "
-                    "(predicted masks with SHARED_PASS)."
-                )
-            if query_idx is None and ab.shape[3] != w.shape[0]:
-                raise RuntimeError(
-                    f"REGION_TOKENS.BIAS 'learned': {w.shape[0]} masks but {ab.shape[3]} queries; "
-                    "pass the query indices of the masks."
-                )
-            ab = ab.bias(i, query_idx)                                          # (l, H, S, hs, ws) bf16
-            hw = concept_out["hw"]
-            if tuple(ab.shape[-2:]) != tuple(hw):
-                l, H, S = ab.shape[:3]
-                ab = F.interpolate(
-                    ab.reshape(l * H, S, *ab.shape[-2:]), size=hw, mode="bilinear", align_corners=False
-                ).reshape(l, H, S, *hw)
-            learned = ab.flatten(-2)
+        mask_bias = torch.log(w.clamp(min=1e-12)).clamp(min=-self.region_bias_clamp)[None, None]
 
-        def block_bias(k):
-            b = mask_bias
-            if learned is not None:
-                b = learned[k][None] if b is None else b + learned[k][None]
-            return b
         # RoPE at the mask centroids (no gradient into the masks through positions).
         pos_region = None
         if self.region_rope == "centroid":
@@ -1060,10 +1070,10 @@ class SAN(nn.Module):
         with torch.autocast(
             weights.device.type, dtype=self.backbone_dtype if half else None, enabled=half
         ):
-            for k, j in enumerate(self.region_blocks):
+            for j in self.region_blocks:
                 x, y = inputs[j]
                 r = self.model.core.region_forward(
-                    j, r, (x[i:i + 1], y[i:i + 1]), ctx, block_bias(k), pos_region=pos_region
+                    j, r, (x[i:i + 1], y[i:i + 1]), ctx, mask_bias, pos_region=pos_region
                 )
                 if j in self.mask_head_layers:
                     out[j] = r[0]
@@ -1172,9 +1182,6 @@ class SAN(nn.Module):
             params = list(self.mask_head.parameters())
             if ref is None and self.image_adapter is not None:
                 params += list(self.image_adapter.parameters())
-            attn_mlp = getattr(self.side_adapter_network.mask_decoder, "attn_mlp", None)
-            if attn_mlp is not None:
-                params += list(attn_mlp.parameters())
             losses["loss_mask_head_cls"] = zero + sum(p.sum() * 0.0 for p in params)
             # Depends on the class names only, not on the batch: keep it as is.
             losses.update(self._text_anchor_loss())
@@ -1280,10 +1287,7 @@ class SAN(nn.Module):
             k: feats[k].detach().float().transpose(1, 2).reshape(feats[k].shape[0], feats[k].shape[-1], h, w)
             for k in self.feature_layers
         }
-        sa_out = self.side_adapter_network(image_tensor, backbone_features)
-        mask_preds, mask_logits = sa_out[0], sa_out[1]
-        # [B, layers, heads, Q, h, w] learned attention bias (REGION_TOKENS.BIAS learned).
-        attn_bias = sa_out[2] if len(sa_out) > 2 else None
+        mask_preds, mask_logits = self.side_adapter_network(image_tensor, backbone_features)[:2]
         keep = self.concept_train_vocab.get(dataset_name, (None, None))[0] if self.training else None
         concept_out = {
             "scores": None,
@@ -1292,7 +1296,6 @@ class SAN(nn.Module):
             "keep": keep,
             "block_inputs": segment_data.get("block_inputs"),
             "block_ctx": segment_data.get("block_ctx"),
-            "attn_bias": attn_bias,
         }
         return mask_logits, mask_preds, concept_out
 
@@ -1307,6 +1310,11 @@ class SAN(nn.Module):
         images_tensor = images.tensor
 
         dataset_name = self._dataset_name(batched_inputs)
+        if self.training and self.mask_head_caption_trained:
+            raise RuntimeError(
+                "MODEL.CONCEPT.MASK_HEAD.CAPTION_TRAINED: the mask head is trained on captions by "
+                "tools/train_talk2dino.py (stage 2); train_net.py only evaluates this config (--eval-only)."
+            )
         if self.concept_gt_masks and not self.training:
             return self.gt_mask_inference(batched_inputs, images, dataset_name)
         if self.cls_trainable and self.training and not self.concept_joint:
@@ -1368,6 +1376,14 @@ class SAN(nn.Module):
                             self.concept_classifier.pixel_map(
                                 concept_out["scores"], concept_out["hw"]
                             ),
+                            size=(images.tensor.shape[-2], images.tensor.shape[-1]),
+                            mode="bilinear",
+                            align_corners=False,
+                        )
+                    elif self.mask_head_only and self.mask_head_dense_baseline:
+                        # Diagnostic: the mask head on every patch, no masks.
+                        concept_pixels = F.interpolate(
+                            self._dense_head_probs(concept_out, dataset_name),
                             size=(images.tensor.shape[-2], images.tensor.shape[-1]),
                             mode="bilinear",
                             align_corners=False,
@@ -1461,13 +1477,7 @@ class SAN(nn.Module):
         """(B, Q, K) concept probabilities of the predicted masks, ensembled with
         the mask head (MASK_HEAD.ENSEMBLE_ALPHA). concept_cls None (MASK_HEAD.ONLY):
         the mask head's probabilities alone."""
-        h, w = concept_out["hw"]
-        m = mask_preds.float()
-        if tuple(m.shape[-2:]) != (h, w):
-            m = F.interpolate(m, size=(h, w), mode="bilinear", align_corners=False)
-        m = m.sigmoid().flatten(2)  # (B, Q, h*w)
-        if self.concept_classifier is not None and self.concept_classifier.binarize_masks:
-            m = (m > self.concept_classifier.mask_threshold).float()
+        m = self.mask_head_weights(mask_preds, concept_out["hw"])  # (B, Q, h*w)
         out = []
         for i in range(m.shape[0]):
             hl = self._head_logits(concept_out, i, m[i], dataset_name)

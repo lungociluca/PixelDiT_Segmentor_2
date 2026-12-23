@@ -1,0 +1,44 @@
+# Two-stage Talk2DINO-style model, stage 1: class-agnostic masks only.
+#
+# The side adapter (side ViT + queries, fused with frozen PixelDiT blocks 2, 4, 6)
+# learns masks and objectness (object / no object) with the Mask2Former losses
+# (mask + dice + objectness, Hungarian matching on COCO-Stuff segments). There is
+# no classifier, no classification loss and no attention-bias branch.
+#
+# The PixelDiT pass is noised to CONCEPT.TIMESTEP (SHARED_PASS, fixed noise at
+# evaluation), conditioned on the empty prompt: the same pass the stage-2
+# classifier reads, so at inference one PixelDiT pass gives masks and classes.
+# Changing TIMESTEP or the condition here means re-training stage 1 for stage 2.
+#
+# Evaluation labels every mask with its best-overlapping GT class (oracle) and
+# logs mask recall / best IoU: it measures the masks alone. Pick the stage-1
+# checkpoint on these numbers.
+#
+# once (empty-prompt cache):
+#   python tools/precompute_text_embeddings.py --config-file configs/talk2dino_stage1_masks.yaml
+# train:
+#   python train_net.py --config-file configs/talk2dino_stage1_masks.yaml --num-gpus 1 OUTPUT_DIR output_talk2dino_stage1
+# then stage 2: see configs/talk2dino_stage2_captions.yaml
+_BASE_: san_clip_vit_res4_coco.yaml
+MODEL:
+  PIXELDIT:
+    FEATURE_LAYERS: [2, 4, 6]
+    CONDITION: "empty"       # unconditional PixelDiT (empty prompt)
+    PROMPT_CACHE: "text_cache/pixeldit_empty_prompt.pt"
+  SIDE_ADAPTER:
+    FUSION_MAP: ["2->0", "4->1", "6->2"]
+  SAN:
+    CLASS_AGNOSTIC: True
+    ORACLE_CLASSES:
+      ENABLED: True
+      ASSIGNMENT: "max_iou"
+      WEIGHT_BY_OBJECTNESS: True
+      MASK_STATS: True
+  CONCEPT:
+    ENABLED: False
+    TIMESTEP: 0.4            # noise level of the one PixelDiT pass (masks and, in stage 2, classes)
+    SHARED_PASS: True
+SOLVER:
+  MAX_ITER: 3000             # optimizer steps (each = IMS_PER_BATCH * GRAD_ACCUM_STEPS images)
+TEST:
+  EVAL_PERIOD: 1000

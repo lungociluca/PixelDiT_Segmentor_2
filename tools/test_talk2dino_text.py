@@ -119,10 +119,15 @@ def test_image_proj_none():
         assert torch.allclose(logits, exp, atol=1e-5), mode
         torch.nn.functional.cross_entropy(logits, torch.tensor([0, 1, 2, 3, 0])).backward()
         assert head.text_proj[0].weight.grad.abs().sum() > 0 and head.logit_scale.grad is not None
-        # Pooled-feature path gives the same as pooling then token_embeddings.
-        feats, w = {6: torch.randn(P, FEAT)}, torch.rand(Q, P)
-        pooled = {6: (w @ feats[6]) / w.sum(-1, keepdim=True)}
-        assert torch.allclose(head.mask_embeddings(feats, w), head.token_embeddings(pooled), atol=1e-5)
+        # Pooled-feature path: "norm" layer-normalises every patch before pooling
+        # (Talk2DINO), then the pooled tokens are embedded without a second norm.
+        feats, w = {6: torch.randn(P, FEAT) * 3 + 1}, torch.rand(Q, P)
+        per_patch = feats[6] if mode == "none" else torch.nn.functional.layer_norm(feats[6], (FEAT,))
+        pooled = {6: (w @ per_patch) / w.sum(-1, keepdim=True)}
+        assert torch.allclose(head.pooled_tokens(feats, w)[6], pooled[6], atol=1e-5), mode
+        assert torch.allclose(
+            head.mask_embeddings(feats, w), head.token_embeddings(pooled, prenormed=True), atol=1e-5
+        ), mode
     # Default unchanged ("mlp"): same modules as before, so old checkpoints load.
     old = MaskEmbedHead(FEAT, TEXT, 1, embed_dim=EMBED, text_proj="talk2dino")
     assert old.img_mlp is not None and len(old.layer_norms) == 1 and old.embed_dim == EMBED

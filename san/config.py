@@ -192,7 +192,9 @@ def add_san_config(cfg):
     #   "none": nothing trainable, as in Talk2DINO: the token itself, L2-normalised;
     #           EMBED_DIM is then the PixelDiT width (1536) and only the text side
     #           (TEXT_PROJ) maps into it. HIDDEN_DIM / DROPOUT are unused.
-    #   "norm": as "none", after a LayerNorm without learned parameters.
+    #   "norm": as "none", but every patch token is layer-normalised (no learned
+    #           parameters) before it is pooled over a mask, as Talk2DINO pools
+    #           DINOv2's per-patch-normalised x_norm_patchtokens.
     cfg.MODEL.CONCEPT.MASK_HEAD.IMAGE_PROJ = "mlp"
     # Text side of the mask head:
     #   "linear" / "mlp": trainable projection of the class-name vectors (LayerNorm
@@ -255,11 +257,23 @@ def add_san_config(cfg):
     # (class-name embeddings), LORA.TRAIN_MODE / LOSS_WEIGHT / DETACH_MASKS /
     # LABEL_SMOOTHING / HOLDOUT_CLASSES, and IMAGE_LORA.
     cfg.MODEL.CONCEPT.MASK_HEAD.ONLY = False
+    # Diagnostic (needs ONLY, no REGION_TOKENS): classify every patch token with
+    # the mask head and ignore the masks, i.e. Talk2DINO's own dense inference on
+    # PixelDiT features. Shows what the class-agnostic masks add.
+    cfg.MODEL.CONCEPT.MASK_HEAD.DENSE_BASELINE = False
+    # Stage 2 of the two-stage setup: psi is trained on image captions by
+    # tools/train_talk2dino.py, from features cached by
+    # tools/cache_mask_embeddings.py. train_net.py then refuses to train this
+    # config and is used with --eval-only only.
+    cfg.MODEL.CONCEPT.MASK_HEAD.CAPTION_TRAINED = False
     # One PixelDiT pass for masks and classes (needs MASK_HEAD.ONLY, no IMAGE_LORA):
     # the image noised to CONCEPT.TIMESTEP feeds the side adapter (FEATURE_LAYERS)
-    # and the mask head (MASK_HEAD.LAYERS). False: the side adapter reads a pass on
-    # the clean image and the mask head a second pass at CONCEPT.TIMESTEP. The side
-    # ViT's own image input stays clean either way.
+    # and the mask head (MASK_HEAD.LAYERS). With CONCEPT.ENABLED False (stage 1,
+    # class-agnostic masks only) it is the side adapter's pass alone, still noised
+    # to CONCEPT.TIMESTEP, so the masks are trained on the features stage 2 reads.
+    # False: the side adapter reads a pass on the clean image and the mask head a
+    # second pass at CONCEPT.TIMESTEP. The side ViT's own image input stays clean
+    # either way.
     cfg.MODEL.CONCEPT.SHARED_PASS = False
     # SAN-style region tokens for the mask head (needs MASK_HEAD.ONLY, no IMAGE_LORA).
     # One token per mask, initialised as the mask-weighted mean of the image tokens
@@ -277,12 +291,7 @@ def add_san_config(cfg):
     # "mask": bias = clamp(log(mask weight on the patch grid), min=-BIAS_CLAMP), the
     # same for every head (log sigmoid of the mask logits for predicted masks, log
     # of the patch coverage for GT masks).
-    # "learned": SAN's attention bias, predicted by the side adapter per query, per
-    # region-token block and per PixelDiT head (query embedding . per-pixel MLP;
-    # last layer zero-initialised). Needs predicted masks: GT_MASKS False,
-    # LORA.TRAIN_MODE joint, SHARED_PASS. With LORA.DETACH_MASKS only the bias
-    # branch is trained by it, not the side ViT / queries.
-    # "mask+learned": the sum; starts exactly as "mask" (the learned part is 0).
+    # Only "mask" remains: the side adapter's learned attention-bias branch was removed.
     cfg.MODEL.CONCEPT.REGION_TOKENS.BIAS = "mask"
     cfg.MODEL.CONCEPT.REGION_TOKENS.BIAS_CLAMP = 10.0
     # RoPE of the region tokens (queries and own keys): "centroid" = the 2D RoPE of

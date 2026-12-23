@@ -1,13 +1,16 @@
 """Precomputed text embeddings, so that no text encoder sits on the GPU while
 training or evaluating.
 
-Two caches, both written by tools/precompute_text_embeddings.py:
+Three caches. The first two are written by tools/precompute_text_embeddings.py:
 
   class cache  (MODEL.CONCEPT.MASK_HEAD.TEXT_CACHE): CLIP sentence embeddings of
                every class-name variant in its prompt(s) ("A picture of a cat"),
                per dataset vocabulary (+ the TEXT_ANCHOR_VOCAB file, if any).
   prompt cache (MODEL.PIXELDIT.PROMPT_CACHE): the Gemma encoding of the prompt
                that conditions every PixelDiT pass (MODEL.PIXELDIT.CONDITION).
+  caption cache (tools/precompute_caption_embeddings.py): CLIP sentence
+               embeddings of image captions (COCO Captions), for the stage-2
+               Talk2DINO training (tools/train_talk2dino.py).
 
 Each cache records the settings it was made with; loading checks them against
 the config and fails with the command that rebuilds the cache.
@@ -127,3 +130,58 @@ def load_prompt_cache(path: str, text_encoder_name: Optional[str], prompt: str
             f"({cache['prompt'][:40]!r}... vs {prompt[:40]!r}...). " + REBUILD_HINT
         )
     return cache["emb"], cache["mask"], cache["tokens_count"]
+
+
+def load_clip_text_encoder(clip_model: str, clip_pretrained: str, device):
+    """(encode(prompts) -> (N, D) raw CLIP sentence embeddings, the CLIP model)."""
+    import open_clip
+
+    # OpenAI CLIP uses QuickGELU. open_clip 2.16 (requirements.txt) builds "openai"
+    # weights with it anyway; newer versions build "ViT-B-16" with GELU unless forced.
+    model, _, _ = open_clip.create_model_and_transforms(
+        clip_model, pretrained=clip_pretrained, force_quick_gelu=clip_pretrained.lower() == "openai",
+    )
+    model = model.to(device).eval()
+    tokenizer = open_clip.get_tokenizer(clip_model)
+
+    @torch.no_grad()
+    def encode(prompts):
+        return model.encode_text(tokenizer(prompts).to(device))
+
+    return encode, model
+
+
+def caption_cache_settings(clip_model: str, clip_pretrained: str) -> dict:
+    return {"clip_model": str(clip_model), "clip_pretrained": str(clip_pretrained)}
+
+
+def save_caption_cache(path: str, settings: dict, image_ids: torch.Tensor, caption_ids: torch.Tensor,
+                       embs: torch.Tensor) -> None:
+    """(N,) image ids, (N,) caption ids and (N, D) raw CLIP embeddings (stored fp16)."""
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    torch.save(
+        {
+            "version": CACHE_VERSION,
+            "settings": settings,
+            "image_ids": image_ids.long().cpu(),
+            "caption_ids": caption_ids.long().cpu(),
+            "embs": embs.detach().half().cpu(),
+        },
+        path,
+    )
+
+
+def load_caption_cache(path: str, settings: Optional[dict] = None) -> dict:
+    if not os.path.isfile(path):
+        raise FileNotFoundError(
+            f"Caption cache {path!r} not found. Build it with tools/precompute_caption_embeddings.py."
+        )
+    cache = _load(path)
+    if cache.get("version") != CACHE_VERSION:
+        raise ValueError(f"{path!r}: cache version {cache.get('version')} != {CACHE_VERSION}.")
+    if settings is not None and cache.get("settings") != settings:
+        raise ValueError(
+            f"{path!r} was made with {cache.get('settings')}, the config asks for {settings} "
+            "(MODEL.CONCEPT.MASK_HEAD.CLIP_MODEL / CLIP_PRETRAINED must match the class prompts)."
+        )
+    return cache
