@@ -69,6 +69,7 @@ def check_meta(meta, mh_cfg):
     want = {
         "layers": sorted(int(k) for k in mh_cfg.LAYERS),
         "image_proj": mh_cfg.IMAGE_PROJ,
+        "feature_space": mh_cfg.FEATURE_SPACE,
     }
     bad = {k: (meta.get(k), v) for k, v in want.items() if meta.get(k) != v}
     if bad:
@@ -211,7 +212,8 @@ def main():
     parser.add_argument("--use-global", action="store_true", help="the whole image is a candidate too")
     parser.add_argument("--pool", choices=("max", "lse"), default="max")
     parser.add_argument("--tau", type=float, default=0.05, help="temperature of --pool lse")
-    parser.add_argument("--freeze-logit-scale", action="store_true")
+    parser.add_argument("--freeze-logit-scale", action="store_true",
+                        help="same as MODEL.CONCEPT.MASK_HEAD.TRAIN_LOGIT_SCALE False")
     parser.add_argument("--val-images", type=int, default=1000, help="held out for retrieval monitoring")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
@@ -246,7 +248,8 @@ def main():
     perm = have[torch.randperm(have.numel(), generator=g)]
     val_rows, train_rows = perm[: args.val_images], perm[args.val_images:]
     head = build_head(mh, C, captions.shape[1], L).to(device)
-    if args.freeze_logit_scale:
+    if args.freeze_logit_scale or not mh.TRAIN_LOGIT_SCALE:
+        logger.info(f"Logit scale fixed at {head.logit_scale.exp().item():.2f}")
         head.logit_scale.requires_grad_(False)
     params = [p for p in head.parameters() if p.requires_grad]
     logger.info(

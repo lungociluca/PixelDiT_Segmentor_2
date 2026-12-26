@@ -286,8 +286,12 @@ def reduce_synonyms(
     score per class (..., K). Identity when every class has a single variant."""
     if variant_class.numel() == num_classes:
         return scores
-    if mode not in ("max", "mean"):
-        raise ValueError(f"MODEL.CONCEPT.SYNONYM_REDUCE must be 'max' or 'mean', got {mode!r}")
+    if mode not in ("max", "mean", "first"):
+        raise ValueError(f"MODEL.CONCEPT.SYNONYM_REDUCE must be 'max', 'mean' or 'first', got {mode!r}")
+    if mode == "first":  # the main name of every class (see class_name_variants)
+        vc = variant_class.to(scores.device)
+        first = (vc[None] == torch.arange(num_classes, device=vc.device)[:, None]).int().argmax(1)
+        return scores[..., first]
     idx = variant_class.to(scores.device).expand(*scores.shape[:-1], -1)
     out = scores.new_zeros(*scores.shape[:-1], num_classes)
     return out.scatter_reduce(
@@ -476,6 +480,9 @@ class MaskEmbedHead(nn.Module):
         Pooling first would let a few high-norm patches of the un-normalised
         PixelDiT residual stream dominate a mask's mean. Region tokens (single
         tokens) are normalised as they are.
+      - "l2": as "norm", with a per-patch L2 normalisation instead. For the
+        REPA-projected tokens (MASK_HEAD.FEATURE_SPACE "repa"), which were
+        trained with a cosine loss: only their direction carries information.
     """
 
     def __init__(
@@ -507,13 +514,13 @@ class MaskEmbedHead(nn.Module):
             )
         if text_proj == "frozen" and (text_mean is None or text_std is None):
             raise ValueError("MaskEmbedHead: text_proj 'frozen' needs text_mean and text_std.")
-        if image_proj not in ("mlp", "none", "norm"):
+        if image_proj not in ("mlp", "none", "norm", "l2"):
             raise ValueError(
-                f"MODEL.CONCEPT.MASK_HEAD.IMAGE_PROJ must be 'mlp', 'none' or 'norm', got {image_proj!r}"
+                f"MODEL.CONCEPT.MASK_HEAD.IMAGE_PROJ must be 'mlp', 'none', 'norm' or 'l2', got {image_proj!r}"
             )
         if text_proj == "frozen" and image_proj != "mlp":
             raise ValueError(
-                "MASK_HEAD.TEXT_PROJ 'frozen' and IMAGE_PROJ 'none'/'norm' leave no trainable map between "
+                "MASK_HEAD.TEXT_PROJ 'frozen' and IMAGE_PROJ 'none'/'norm'/'l2' leave no trainable map between "
                 "the text and image spaces (and their sizes differ). Use IMAGE_PROJ 'mlp' or a trainable TEXT_PROJ."
             )
         self.image_proj = image_proj
@@ -568,10 +575,17 @@ class MaskEmbedHead(nn.Module):
 
     def patch_tokens(self, features: Dict[int, torch.Tensor]) -> Dict[int, torch.Tensor]:
         """{layer: (P, C)} image tokens -> the same, each patch layer-normalised
-        (no learned parameters) with image_proj "norm", unchanged otherwise."""
-        if self.image_proj != "norm":
-            return {k: v.float() for k, v in features.items()}
-        return {k: F.layer_norm(v.float(), v.shape[-1:]) for k, v in features.items()}
+        (no learned parameters) with image_proj "norm", L2-normalised with "l2",
+        unchanged otherwise."""
+        return {k: self._normalize_tokens(v.float()) for k, v in features.items()}
+
+    def _normalize_tokens(self, t: torch.Tensor) -> torch.Tensor:
+        """The parameter-free per-token normalisation of image_proj."""
+        if self.image_proj == "norm":
+            return F.layer_norm(t, t.shape[-1:])
+        if self.image_proj == "l2":
+            return F.normalize(t, dim=-1)
+        return t
 
     def pooled_tokens(self, features: Dict[int, torch.Tensor], weights: torch.Tensor) -> Dict[int, torch.Tensor]:
         """features: {layer: (P, C)} of one image, weights: (Q, P) mask weights on
@@ -593,7 +607,7 @@ class MaskEmbedHead(nn.Module):
         """tokens: {layer: (Q, C)} one feature vector per mask and layer (pooled
         image tokens, or SAN-style region-token states) -> (Q, embed_dim)
         unit-norm mask embeddings. prenormed: the tokens come from
-        pooled_tokens() / patch_tokens(), so image_proj "norm" was already
+        pooled_tokens() / patch_tokens(), so image_proj "norm" / "l2" was already
         applied per patch (it is applied to the tokens themselves otherwise)."""
         layers = sorted(tokens)
         assert len(layers) == self.num_layers, (layers, self.num_layers)
@@ -603,8 +617,8 @@ class MaskEmbedHead(nn.Module):
             t = tokens[k].float()
             if self.image_proj == "mlp":
                 t = self.layer_norms[j](t)
-            elif self.image_proj == "norm" and not prenormed:
-                t = F.layer_norm(t, t.shape[-1:])  # no learned scale / shift
+            elif not prenormed:
+                t = self._normalize_tokens(t)  # no learned scale / shift
             pooled = pooled + w[j] * t
         if self.img_mlp is not None:
             pooled = self.img_mlp(pooled)

@@ -110,6 +110,7 @@ def bare_san(h, concepts, vc, names):
     m = SAN.__new__(SAN)
     torch.nn.Module.__init__(m)
     m.region_tokens = False
+    m.mask_head_inference = "soft_vote"
     m.concept_classifier = None
     m.mask_head = h
     m.concept_embs = {"d": concepts}

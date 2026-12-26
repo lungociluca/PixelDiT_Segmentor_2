@@ -113,7 +113,8 @@ def add_san_config(cfg):
     cfg.MODEL.CONCEPT.CLEAN_NAMES = True
     # Split comma-separated synonyms ("chest of drawers, chest, bureau, dresser")
     # into one concept each; their per-patch scores are combined into one class
-    # score with SYNONYM_REDUCE ("max" or "mean").
+    # score with SYNONYM_REDUCE: "max", "mean", or "first" (only the first name counts,
+    # one prompt set per class as in Talk2DINO; no text cache rebuild needed).
     cfg.MODEL.CONCEPT.SPLIT_SYNONYMS = True
     cfg.MODEL.CONCEPT.SYNONYM_REDUCE = "max"
     # "mean": mean of the name's tokens. "last": its last token.
@@ -195,7 +196,18 @@ def add_san_config(cfg):
     #   "norm": as "none", but every patch token is layer-normalised (no learned
     #           parameters) before it is pooled over a mask, as Talk2DINO pools
     #           DINOv2's per-patch-normalised x_norm_patchtokens.
+    #   "l2":   as "norm", but every patch token is L2-normalised instead. For
+    #           FEATURE_SPACE "repa": REPA trains the projector with a per-patch cosine
+    #           loss, so only the direction of its output is meaningful.
     cfg.MODEL.CONCEPT.MASK_HEAD.IMAGE_PROJ = "mlp"
+    # Space of the image tokens the mask head pools (classification only, the side
+    # adapter always reads the PixelDiT tokens of PIXELDIT.FEATURE_LAYERS):
+    #   "token": the PixelDiT tokens after LAYERS (1536-d).
+    #   "repa":  those tokens through PixelDiT's own frozen REPA projector (MLP,
+    #            1536 -> 768), which was trained to match DINOv2 ViT-B patch features.
+    #            LAYERS must be the REPA block ([6]); no REGION_TOKENS. The PixelDiT
+    #            checkpoint must hold the projector (checked when the model is built).
+    cfg.MODEL.CONCEPT.MASK_HEAD.FEATURE_SPACE = "token"
     # Text side of the mask head:
     #   "linear" / "mlp": trainable projection of the class-name vectors (LayerNorm
     #       + Linear / MLP) into an EMBED_DIM space. Fitted on the training names
@@ -239,6 +251,25 @@ def add_san_config(cfg):
     # evaluation: the statistics are recomputed from it when the model is built.
     cfg.MODEL.CONCEPT.MASK_HEAD.TEXT_ANCHOR_VOCAB = ""
     cfg.MODEL.CONCEPT.MASK_HEAD.INIT_LOGIT_SCALE = 20.0
+    # False: the logit scale stays at INIT_LOGIT_SCALE in the caption training
+    # (tools/train_talk2dino.py), as in Talk2DINO's released code (1 / 0.07).
+    cfg.MODEL.CONCEPT.MASK_HEAD.TRAIN_LOGIT_SCALE = True
+    # How the mask head's scores become a segmentation (needs ONLY for "argmax"):
+    #   "soft_vote": Mask2Former: every mask adds softmax(class logits) * objectness *
+    #                mask probability to the pixels it covers. Depends on the logit
+    #                scale; many uncertain masks can outvote a confident one.
+    #   "argmax":    as Talk2DINO, no softmax and no vote: every pixel takes the class
+    #                similarities of the one mask that owns it (highest objectness *
+    #                mask probability), then the best class. Independent of the logit
+    #                scale. With DENSE_BASELINE: the per-patch similarities themselves.
+    cfg.MODEL.CONCEPT.MASK_HEAD.INFERENCE = "soft_vote"
+    # Sliding windows for the features the mask head pools, at evaluation / caching:
+    # square windows of WINDOW pixels every WINDOW_STRIDE pixels (multiples of 16), the
+    # normalised patch tokens averaged where windows overlap (= averaging the
+    # similarities, Talk2DINO's slide inference). One extra PixelDiT pass per window;
+    # the masks still come from the whole image. 0 = off.
+    cfg.MODEL.CONCEPT.MASK_HEAD.WINDOW = 0
+    cfg.MODEL.CONCEPT.MASK_HEAD.WINDOW_STRIDE = 512
     cfg.MODEL.CONCEPT.MASK_HEAD.DROPOUT = 0.0
     cfg.MODEL.CONCEPT.MASK_HEAD.LOSS_WEIGHT = 1.0
     # Classification loss of the mask head on the matched masks:

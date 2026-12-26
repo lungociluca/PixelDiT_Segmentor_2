@@ -21,7 +21,8 @@ Needs the class-prompt cache of the config (MASK_HEAD.TEXT_CACHE; the model
 loads it when it is built), see tools/precompute_text_embeddings.py.
 Resumable (finished chunks are skipped) and shardable over GPUs / machines:
     CUDA_VISIBLE_DEVICES=k python tools/cache_mask_embeddings.py ... --shard-id k --num-shards N
-Size: 118k images x K=20 masks x 1 layer x 1536 x fp16 ~ 7.3 GB.
+Size: 118k images x K=20 masks x 1 layer x 1536 x fp16 ~ 7.3 GB (768-d, half of it,
+with MASK_HEAD.FEATURE_SPACE "repa").
 """
 import argparse
 import json
@@ -62,7 +63,7 @@ def check_cfg(cfg):
     c = cfg.MODEL.CONCEPT
     if not (c.ENABLED and c.MASK_HEAD.ENABLED and c.MASK_HEAD.ONLY):
         raise ValueError("Needs MODEL.CONCEPT.ENABLED, MASK_HEAD.ENABLED and MASK_HEAD.ONLY (the stage-2 config).")
-    if c.MASK_HEAD.IMAGE_PROJ not in ("norm", "none"):
+    if c.MASK_HEAD.IMAGE_PROJ not in ("norm", "l2", "none"):
         # With "mlp" the image side trains too; its cached input (the pooled tokens)
         # would still be valid, but the setup is not Talk2DINO's.
         logger.warning(f"MASK_HEAD.IMAGE_PROJ {c.MASK_HEAD.IMAGE_PROJ!r}: the image MLP will be trained on captions too.")
@@ -147,6 +148,8 @@ def main():
     save_meta(args.out, {
         "layers": sorted(int(k) for k in c.MASK_HEAD.LAYERS),
         "image_proj": c.MASK_HEAD.IMAGE_PROJ,
+        "feature_space": c.MASK_HEAD.FEATURE_SPACE,
+        "window": [int(c.MASK_HEAD.WINDOW), int(c.MASK_HEAD.WINDOW_STRIDE)] if c.MASK_HEAD.WINDOW > 0 else [0, 0],
         "prenormed": not c.REGION_TOKENS.ENABLED,
         "region_tokens": bool(c.REGION_TOKENS.ENABLED),
         "timestep": float(c.TIMESTEP),

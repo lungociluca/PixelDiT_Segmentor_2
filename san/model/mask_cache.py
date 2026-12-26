@@ -1,7 +1,7 @@
 """Cached mask embeddings for the stage-2 caption training (Talk2DINO's psi).
 
 After stage 1 the masks, the frozen PixelDiT and a parameter-free vision side
-(MODEL.CONCEPT.MASK_HEAD.IMAGE_PROJ "norm" / "none") no longer change, so what the
+(MODEL.CONCEPT.MASK_HEAD.IMAGE_PROJ "norm" / "l2" / "none") no longer change, so what the
 mask head embeds for every mask of a training image is fixed. It is computed
 once by tools/cache_mask_embeddings.py and psi is trained from it
 (tools/train_talk2dino.py) without running PixelDiT again.
@@ -37,6 +37,10 @@ def save_meta(cache_dir: str, meta: dict) -> None:
     path = os.path.join(cache_dir, "meta.pt")
     if os.path.isfile(path):
         old = torch.load(path, map_location="cpu", weights_only=False)
+        # Caches older than MASK_HEAD.FEATURE_SPACE / WINDOW.
+        defaults = {"feature_space": "token", "window": [0, 0]}
+        old = dict(defaults, **old)
+        meta = dict(defaults, **meta)
         diff = {k: (old.get(k), v) for k, v in meta.items() if k != "shards" and old.get(k) != v}
         if diff:
             raise ValueError(
@@ -53,6 +57,7 @@ def load_meta(cache_dir: str) -> dict:
     meta = torch.load(path, map_location="cpu", weights_only=False)
     if meta.get("version") != MASK_CACHE_VERSION:
         raise ValueError(f"{path!r}: version {meta.get('version')} != {MASK_CACHE_VERSION}.")
+    meta.setdefault("feature_space", "token")  # caches older than MASK_HEAD.FEATURE_SPACE
     return meta
 
 

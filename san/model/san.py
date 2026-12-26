@@ -194,6 +194,10 @@ def get_model(load_text_encoder=True):
         del state_dict["state_dict"]["pos_embed"]
 
     missing, unexpected = model.load_state_dict(state_dict["state_dict"], strict=False)
+    # strict=False: remember whether the REPA projector really came from the checkpoint
+    # (MASK_HEAD.FEATURE_SPACE "repa" must not run on a randomly initialised one).
+    model.repa_missing_keys = [k for k in missing if k.startswith("_repa_projector.")]
+    model.repa_unexpected_keys = [k for k in unexpected if "repa" in k.lower()]
     return model.eval().to(torch.float32), tokenizer, text_encoder.eval() if text_encoder is not None else None
 
 
@@ -249,6 +253,7 @@ class SAN(nn.Module):
         mask_head_embed_dim: int = 768,
         mask_head_hidden_dim: int = 1024,
         mask_head_image_proj: str = "mlp",
+        mask_head_feature_space: str = "token",
         mask_head_text_proj: str = "linear",
         mask_head_text_anchor_weight: float = 0.0,
         mask_head_text_anchor_vocab: str = "",
@@ -266,6 +271,9 @@ class SAN(nn.Module):
         mask_head_only: bool = False,
         mask_head_dense_baseline: bool = False,
         mask_head_caption_trained: bool = False,
+        mask_head_inference: str = "soft_vote",
+        mask_head_window: int = 0,
+        mask_head_window_stride: int = 512,
         shared_pass: bool = False,
         region_tokens: bool = False,
         region_start_block: int = 4,
@@ -327,6 +335,28 @@ class SAN(nn.Module):
                     "MODEL.CONCEPT.MASK_HEAD.DENSE_BASELINE classifies patch tokens; region tokens need masks."
                 )
         self.mask_head_dense_baseline = mask_head_dense_baseline
+        if mask_head_inference not in ("soft_vote", "argmax"):
+            raise ValueError(
+                f"MODEL.CONCEPT.MASK_HEAD.INFERENCE must be 'soft_vote' or 'argmax', got {mask_head_inference!r}"
+            )
+        if mask_head_inference == "argmax" and not mask_head_only:
+            raise ValueError("MODEL.CONCEPT.MASK_HEAD.INFERENCE 'argmax' needs MODEL.CONCEPT.MASK_HEAD.ONLY.")
+        self.mask_head_inference = mask_head_inference
+        # Sliding-window features for the mask head (evaluation only).
+        if mask_head_window > 0:
+            if not mask_head_only or region_tokens:
+                raise ValueError(
+                    "MODEL.CONCEPT.MASK_HEAD.WINDOW needs MODEL.CONCEPT.MASK_HEAD.ONLY and no REGION_TOKENS."
+                )
+            if mask_head_window % 16 or mask_head_window_stride % 16 or not (
+                0 < mask_head_window_stride <= mask_head_window
+            ):
+                raise ValueError(
+                    "MODEL.CONCEPT.MASK_HEAD.WINDOW / WINDOW_STRIDE must be multiples of 16 with "
+                    f"0 < stride <= window, got {mask_head_window} / {mask_head_window_stride}"
+                )
+        self.mask_head_window = int(mask_head_window)
+        self.mask_head_window_stride = int(mask_head_window_stride)
         # REGION_TOKENS: SAN-style mask tokens through the last PixelDiT blocks.
         if region_tokens:
             if not mask_head_only:
@@ -408,6 +438,19 @@ class SAN(nn.Module):
             raise ValueError(f"MODEL.CONCEPT.MASK_HEAD.LAYERS must list PixelDiT blocks >= 1, got {mask_head_layers}")
         if not 0.0 <= mask_head_ensemble_alpha <= 1.0:
             raise ValueError(f"MODEL.CONCEPT.MASK_HEAD.ENSEMBLE_ALPHA must be in [0, 1], got {mask_head_ensemble_alpha}")
+        # Tokens the mask head pools: PixelDiT's own ("token"), or mapped to the
+        # DINOv2-aligned space by PixelDiT's frozen REPA projector ("repa"). The side
+        # adapter is not affected.
+        if mask_head_feature_space not in ("token", "repa"):
+            raise ValueError(
+                f"MODEL.CONCEPT.MASK_HEAD.FEATURE_SPACE must be 'token' or 'repa', got {mask_head_feature_space!r}"
+            )
+        if mask_head_feature_space == "repa" and region_tokens:
+            raise ValueError(
+                "MODEL.CONCEPT.MASK_HEAD.FEATURE_SPACE 'repa' projects image patch tokens; "
+                "disable MODEL.CONCEPT.REGION_TOKENS."
+            )
+        self.mask_head_feature_space = mask_head_feature_space if mask_head else "token"
         self.mask_head_loss_weight = mask_head_loss_weight
         if mask_head_loss not in ("ce", "infonce"):
             raise ValueError(f"MODEL.CONCEPT.MASK_HEAD.LOSS must be 'ce' or 'infonce', got {mask_head_loss!r}")
@@ -491,6 +534,9 @@ class SAN(nn.Module):
                 f"{self.mask_head_layers} go deeper than the {num_blocks} PixelDiT patch blocks."
             )
 
+        if self.mask_head_feature_space == "repa":
+            self._check_repa_projector()
+
         # The diffusion model is always conditioned on one dataset-agnostic prompt
         # (MODEL.PIXELDIT.CONDITION): the default prompt, or the empty prompt.
         self.condition_prompt = pixeldit_condition_prompt(pixeldit_condition)
@@ -521,9 +567,9 @@ class SAN(nn.Module):
         self.concept_embs = {}
         # dataset_name -> (N,) class index of every concept (N > K with synonyms).
         self.concept_variant_class = {}
-        if concept_synonym_reduce not in ("max", "mean"):
+        if concept_synonym_reduce not in ("max", "mean", "first"):
             raise ValueError(
-                f"MODEL.CONCEPT.SYNONYM_REDUCE must be 'max' or 'mean', got {concept_synonym_reduce!r}"
+                f"MODEL.CONCEPT.SYNONYM_REDUCE must be 'max', 'mean' or 'first', got {concept_synonym_reduce!r}"
             )
         self.concept_synonym_reduce = concept_synonym_reduce
         self.concept_position = 0
@@ -693,7 +739,8 @@ class SAN(nn.Module):
                 anchor = torch.cat(anchor).float()
                 text_mean, text_std = text_standardization(anchor)
                 self.mask_head = MaskEmbedHead(
-                    hidden_size,
+                    self.model._repa_projector[-1].out_features
+                    if self.mask_head_feature_space == "repa" else hidden_size,
                     text_dim,
                     num_layers=len(self.mask_head_layers),
                     embed_dim=mask_head_embed_dim,
@@ -707,7 +754,8 @@ class SAN(nn.Module):
                     image_proj=mask_head_image_proj,
                 )
                 get_root_logger().info(
-                    f"Mask head image side: {mask_head_image_proj}, embedding dim {self.mask_head.embed_dim}"
+                    f"Mask head image side: {self.mask_head_feature_space} features, {mask_head_image_proj}, "
+                    f"embedding dim {self.mask_head.embed_dim}"
                 )
                 get_root_logger().info(
                     f"Mask head text side: {mask_head_text_encoder} -> {mask_head_text_proj}, "
@@ -810,6 +858,7 @@ class SAN(nn.Module):
             "mask_head_embed_dim": cfg.MODEL.CONCEPT.MASK_HEAD.EMBED_DIM,
             "mask_head_hidden_dim": cfg.MODEL.CONCEPT.MASK_HEAD.HIDDEN_DIM,
             "mask_head_image_proj": cfg.MODEL.CONCEPT.MASK_HEAD.IMAGE_PROJ,
+            "mask_head_feature_space": cfg.MODEL.CONCEPT.MASK_HEAD.FEATURE_SPACE,
             "mask_head_text_proj": cfg.MODEL.CONCEPT.MASK_HEAD.TEXT_PROJ,
             "mask_head_text_anchor_weight": cfg.MODEL.CONCEPT.MASK_HEAD.TEXT_ANCHOR_WEIGHT,
             "mask_head_text_anchor_vocab": cfg.MODEL.CONCEPT.MASK_HEAD.TEXT_ANCHOR_VOCAB,
@@ -827,6 +876,9 @@ class SAN(nn.Module):
             "mask_head_only": cfg.MODEL.CONCEPT.MASK_HEAD.ONLY,
             "mask_head_dense_baseline": cfg.MODEL.CONCEPT.MASK_HEAD.DENSE_BASELINE,
             "mask_head_caption_trained": cfg.MODEL.CONCEPT.MASK_HEAD.CAPTION_TRAINED,
+            "mask_head_inference": cfg.MODEL.CONCEPT.MASK_HEAD.INFERENCE,
+            "mask_head_window": cfg.MODEL.CONCEPT.MASK_HEAD.WINDOW,
+            "mask_head_window_stride": cfg.MODEL.CONCEPT.MASK_HEAD.WINDOW_STRIDE,
             "shared_pass": cfg.MODEL.CONCEPT.SHARED_PASS,
             "region_tokens": cfg.MODEL.CONCEPT.REGION_TOKENS.ENABLED,
             "region_start_block": cfg.MODEL.CONCEPT.REGION_TOKENS.START_BLOCK,
@@ -923,6 +975,71 @@ class SAN(nn.Module):
             return {"feature_layers": sorted(set(extra_layers)), "block_input_layers": list(self.region_blocks)}
         return {"feature_layers": sorted(set(extra_layers) | set(self.mask_head_layers))}
 
+    def _check_repa_projector(self):
+        """MASK_HEAD.FEATURE_SPACE "repa": the projector must come from the PixelDiT
+        checkpoint and be applied to the block it was trained on."""
+        block = int(self.model.core.repa_encoder_index)
+        if self.mask_head_layers != [block]:
+            raise ValueError(
+                f"MODEL.CONCEPT.MASK_HEAD.FEATURE_SPACE 'repa': the REPA projector was trained on block {block}, "
+                f"set MODEL.CONCEPT.MASK_HEAD.LAYERS [{block}] (got {self.mask_head_layers})."
+            )
+        if self.model.repa_missing_keys:
+            raise RuntimeError(
+                "MODEL.CONCEPT.MASK_HEAD.FEATURE_SPACE 'repa' needs PixelDiT's REPA projector, but the PixelDiT "
+                f"checkpoint lacks {self.model.repa_missing_keys}; it would be random. REPA-like keys under "
+                f"other names in that checkpoint: {self.model.repa_unexpected_keys or 'none'}."
+            )
+
+    def repa_tokens(self, tokens):
+        """(..., hidden) PixelDiT tokens after the REPA block -> (..., 768) fp32
+        tokens in the space aligned with DINOv2 patch features (frozen projector,
+        run in the backbone's dtype). Per token: usable for any consumer of them."""
+        proj = self.model._repa_projector
+        with torch.autocast(tokens.device.type, enabled=False):
+            return proj(tokens.to(proj[0].weight.dtype)).float()
+
+    def _mask_head_features(self, features):
+        """{layer: (B, h*w, hidden)} taps of a backbone pass -> the image tokens the
+        mask head pools (MASK_HEAD.LAYERS, in MASK_HEAD.FEATURE_SPACE). Returns new
+        tensors: what the side adapter reads from `features` is unchanged."""
+        feats = {k: features[k] for k in self.mask_head_layers if k in features}
+        if self.mask_head_feature_space == "repa":
+            feats = {k: self.repa_tokens(v) for k, v in feats.items()}
+        return feats
+
+    def _use_windows(self, image_tensor, train):
+        w = self.mask_head_window
+        return not train and w > 0 and max(image_tensor.shape[-2:]) > w
+
+    def _window_features(self, x):
+        """MASK_HEAD.WINDOW: {layer: (B, h*w, C)} mask-head tokens of the (noised)
+        image x, one PixelDiT pass per window. Every token is normalised as the mask
+        head does (IMAGE_PROJ) before the overlapping windows are averaged."""
+        p, (H, W) = self.size_divisibility, x.shape[-2:]
+        size, stride = self.mask_head_window, self.mask_head_window_stride
+
+        def starts(n):
+            last = max(n - size, 0)
+            return sorted(set(list(range(0, last, stride)) + [last]))
+
+        h, w = H // p, W // p
+        total, count = {}, torch.zeros(h, w, 1, device=x.device)
+        for top in starts(H):
+            for left in starts(W):
+                crop = x[..., top:top + size, left:left + size]
+                seg = self._mask_head_taps()
+                self._run_backbone(crop, seg, timestep=self.concept_timestep if self.concept_timestep > 0 else None)
+                ch, cw = seg["hw"]
+                rows, cols = slice(top // p, top // p + ch), slice(left // p, left // p + cw)
+                count[rows, cols] += 1
+                feats = self.mask_head.patch_tokens(self._mask_head_features(seg["features"]))
+                for k, v in feats.items():
+                    if k not in total:
+                        total[k] = v.new_zeros(v.shape[0], h, w, v.shape[-1])
+                    total[k][:, rows, cols] += v.reshape(v.shape[0], ch, cw, -1)
+        return {k: (v / count).flatten(1, 2) for k, v in total.items()}
+
     def _noised(self, image_tensor, train):
         """The image noised to MODEL.CONCEPT.TIMESTEP: (1 - t) * image + t * noise.
         Fresh noise in training, the fixed NOISE_SEED noise otherwise (reproducible
@@ -969,7 +1086,8 @@ class SAN(nn.Module):
             "scores": scores,
             "hw": segment_data["hw"],
             # {layer: (B, h*w, hidden)} image tokens for the mask head ({} without it).
-            "features": segment_data.get("features", {}),
+            "features": self._window_features(x) if self._use_windows(x, train)
+            else self._mask_head_features(segment_data.get("features", {})),
             "keep": keep,
             # REGION_TOKENS: {block: (s, y)} cached block inputs and the block context.
             "block_inputs": segment_data.get("block_inputs"),
@@ -997,7 +1115,7 @@ class SAN(nn.Module):
         """{layer: (S, C)} what the mask head embeds for the masks `weights`
         (S, h*w) of image i, before its layer combination: the region-token
         states (REGION_TOKENS), or the mask-weighted means of the image tokens,
-        each patch layer-normalised first with IMAGE_PROJ "norm" (prenormed).
+        each patch normalised first with IMAGE_PROJ "norm" / "l2" (prenormed).
         tools/cache_mask_embeddings.py caches exactly these for the caption
         training (stage 2), so training and inference embed masks the same way."""
         if self.region_tokens:
@@ -1019,8 +1137,9 @@ class SAN(nn.Module):
 
     @torch.no_grad()
     def _dense_head_probs(self, concept_out, dataset_name):
-        """MASK_HEAD.DENSE_BASELINE: (B, K, h, w) class probabilities of every
-        patch from the mask head alone, no masks (Talk2DINO's inference)."""
+        """MASK_HEAD.DENSE_BASELINE: (B, K, h, w) class probabilities (similarities
+        with INFERENCE "argmax", as Talk2DINO) of every patch from the mask head
+        alone, no masks."""
         _, variant_class, num_classes = self._concept_variants(dataset_name)
         concepts = self.concept_embs[dataset_name]
         h, w = concept_out["hw"]
@@ -1031,7 +1150,9 @@ class SAN(nn.Module):
                 logits = self.mask_head.dense_logits(
                     feats, concepts, variant_class, num_classes, self.concept_synonym_reduce
                 )
-                out.append(logits.softmax(-1).t().reshape(num_classes, h, w))
+                if self.mask_head_inference != "argmax":
+                    logits = logits.softmax(-1)
+                out.append(logits.t().reshape(num_classes, h, w))
         return torch.stack(out)
 
     def _region_token_states(self, concept_out, i, weights, query_idx=None):
@@ -1272,9 +1393,8 @@ class SAN(nn.Module):
         concept_out is returned in training too (for the joint classification loss)."""
         t = self.concept_timestep
         segment_data = self._mask_head_taps(self.feature_layers)
-        self._run_backbone(
-            self._noised(image_tensor, self.training), segment_data, timestep=t if t > 0 else None
-        )
+        x = self._noised(image_tensor, self.training)
+        self._run_backbone(x, segment_data, timestep=t if t > 0 else None)
         feats = segment_data["features"]
         for k, v in feats.items():
             if not torch.isfinite(v).all():
@@ -1292,7 +1412,8 @@ class SAN(nn.Module):
         concept_out = {
             "scores": None,
             "hw": (h, w),
-            "features": {k: feats[k] for k in self.mask_head_layers if k in feats},
+            "features": self._window_features(x) if self._use_windows(x, self.training)
+            else self._mask_head_features(feats),
             "keep": keep,
             "block_inputs": segment_data.get("block_inputs"),
             "block_ctx": segment_data.get("block_ctx"),
@@ -1422,6 +1543,20 @@ class SAN(nn.Module):
                     )
                     continue
 
+                if concept_cls is not None and self.mask_head_inference == "argmax":
+                    owner = F.softmax(mask_cls_result.float(), dim=-1)[:, :-1].sum(-1)
+                    if not self.concept_weight_by_objectness:
+                        owner = torch.ones_like(owner)
+                    if self.sem_seg_postprocess_before_inference:
+                        mask_pred_result = retry_if_cuda_oom(sem_seg_postprocess)(
+                            mask_pred_result, image_size, height, width
+                        )
+                    r = retry_if_cuda_oom(self.owner_inference)(concept_cls[i], owner, mask_pred_result)
+                    if not self.sem_seg_postprocess_before_inference:
+                        r = retry_if_cuda_oom(sem_seg_postprocess)(r, image_size, height, width)
+                    processed_results[-1]["sem_seg"] = r
+                    continue
+
                 if concept_cls is not None:
                     # Replace the (object / no object) scores with open-vocabulary
                     # class probabilities from concept attention.
@@ -1476,12 +1611,14 @@ class SAN(nn.Module):
     def _ensemble_with_head(self, concept_cls, concept_out, mask_preds, dataset_name):
         """(B, Q, K) concept probabilities of the predicted masks, ensembled with
         the mask head (MASK_HEAD.ENSEMBLE_ALPHA). concept_cls None (MASK_HEAD.ONLY):
-        the mask head's probabilities alone."""
+        the mask head's probabilities alone, or its logits with INFERENCE "argmax"."""
         m = self.mask_head_weights(mask_preds, concept_out["hw"])  # (B, Q, h*w)
         out = []
         for i in range(m.shape[0]):
             hl = self._head_logits(concept_out, i, m[i], dataset_name)
-            if concept_cls is None:
+            if concept_cls is None and self.mask_head_inference == "argmax":
+                out.append(hl.float())
+            elif concept_cls is None:
                 out.append(hl.float().softmax(-1) * (m[i].sum(-1, keepdim=True) > 0))
             else:
                 out.append(ensemble_probs(concept_cls[i], hl, self.mask_head_alpha))
@@ -1623,6 +1760,16 @@ class SAN(nn.Module):
                 }
             )
         return new_targets
+
+    @staticmethod
+    def owner_inference(mask_scores, objectness, mask_pred):
+        """MASK_HEAD.INFERENCE "argmax": (Q, C) class scores, (Q,) objectness and
+        (Q, H, W) mask logits -> (C, H, W): every pixel gets the class scores of the
+        mask with the highest objectness * mask probability there. No softmax over
+        the classes and no sum over masks, so a common factor of the scores (the
+        logit scale) never changes the predicted class."""
+        owner = (mask_pred.float().sigmoid() * objectness[:, None, None]).argmax(0)   # (H, W)
+        return mask_scores.t()[:, owner]
 
     def semantic_inference(self, mask_cls, mask_pred, cls_are_probs=False):
         # cls_are_probs: mask_cls is already (Q, C) class probabilities without the

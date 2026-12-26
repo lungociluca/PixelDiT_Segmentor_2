@@ -1,0 +1,38 @@
+# Stage 2 on DINOv2-aligned features (classification only).
+#
+# As talk2dino_stage2_captions.yaml, but a mask's embedding is pooled from the
+# PixelDiT tokens after block 6 passed through PixelDiT's own frozen REPA projector
+# (MLP, 1536 -> 768), the space that was trained to match DINOv2 ViT-B patch
+# features. Every projected patch is L2-normalised before pooling (REPA uses a
+# cosine loss). psi is then 512 -> 768 -> 768.
+#
+# The masks do not change: the side adapter still reads the raw tokens of blocks
+# 2, 4, 6, so the stage-1 checkpoint is reused as is. The class-prompt, caption and
+# empty-prompt caches are reused too. The mask cache and psi must be rebuilt.
+#   1. python tools/cache_mask_embeddings.py --config-file configs/talk2dino_stage2_captions_repa.yaml \
+#          --captions datasets/coco/annotations/captions_train2017.json --image-root datasets/coco/train2017 \
+#          --out mask_cache/coco_train2017_stage1_repa MODEL.WEIGHTS output_talk2dino_stage1/model_final.pth
+#   2. python tools/train_talk2dino.py --config-file configs/talk2dino_stage2_captions_repa.yaml \
+#          --mask-cache mask_cache/coco_train2017_stage1_repa \
+#          --caption-cache text_cache/clip_vitb16_coco_captions_train2017.pt \
+#          --stage1-weights output_talk2dino_stage1/model_final.pth --output output_talk2dino_stage2_aligned --epochs 100
+#   3. python train_net.py --eval-only --config-file configs/talk2dino_stage2_captions_repa.yaml \
+#          MODEL.WEIGHTS output_talk2dino_stage2_aligned/model_final.pth OUTPUT_DIR output_talk2dino_stage2_aligned/eval
+#
+# Classification follows Talk2DINO's released code: logit scale fixed at 1 / 0.07 while
+# psi trains, one name per class, no softmax and no vote over masks (every pixel takes
+# the best class of the one mask that owns it). None of this changes the mask cache.
+# ablations at evaluation (no training):
+#   MODEL.CONCEPT.MASK_HEAD.INFERENCE soft_vote      (the previous mask voting)
+#   MODEL.CONCEPT.SYNONYM_REDUCE max                 (the previous best-synonym score)
+#   MODEL.CONCEPT.MASK_HEAD.WINDOW 1024              (sliding windows, stride 512; slower)
+#   MODEL.CONCEPT.MASK_HEAD.DENSE_BASELINE True      (Talk2DINO's per-patch labels, no masks)
+_BASE_: talk2dino_stage2_captions.yaml
+MODEL:
+  CONCEPT:
+    SYNONYM_REDUCE: "first"
+    MASK_HEAD:
+      TRAIN_LOGIT_SCALE: False
+      INFERENCE: "argmax"
+      FEATURE_SPACE: "repa"
+      IMAGE_PROJ: "l2"
