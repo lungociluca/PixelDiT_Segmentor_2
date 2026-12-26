@@ -1,0 +1,19 @@
+# Control experiment: real DINOv2 features and Talk2DINO's released psi in this pipeline.
+# Nothing is cached or trained; masks are the stage-1 ones. It separates the PixelDiT
+# features / psi training from the masks and the evaluation code.
+#   git clone https://github.com/lorebianchi98/Talk2DINO ../Talk2DINO
+#   python tools/make_talk2dino_checkpoint.py --stage1-weights output_talk2dino_stage1/model_final.pth \
+#       --psi ../Talk2DINO/weights/vitb_mlp_infonce.pth --output output_dinov2_control/model.pth
+#   python train_net.py --eval-only --config-file configs/talk2dino_dinov2_control.yaml \
+#       MODEL.WEIGHTS output_dinov2_control/model.pth OUTPUT_DIR output_dinov2_control/dense \
+#       MODEL.CONCEPT.MASK_HEAD.DENSE_BASELINE True      # no masks: Talk2DINO itself (paper: 21.1 on ADE-150)
+#   the same without DENSE_BASELINE: the stage-1 masks;  with MODEL.CONCEPT.GT_MASKS True: perfect masks
+# timm downloads the DINOv2 ViT-B/14 (registers) weights on first use.
+# A 1024 window is seen by DINOv2 at 448, i.e. Talk2DINO's 448 windows with stride 224.
+_BASE_: talk2dino_stage2_captions_repa.yaml
+MODEL:
+  CONCEPT:
+    MASK_HEAD:
+      FEATURE_SPACE: "dinov2"
+      WINDOW: 1024
+      WINDOW_STRIDE: 512

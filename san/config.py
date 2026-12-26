@@ -207,7 +207,13 @@ def add_san_config(cfg):
     #            1536 -> 768), which was trained to match DINOv2 ViT-B patch features.
     #            LAYERS must be the REPA block ([6]); no REGION_TOKENS. The PixelDiT
     #            checkpoint must hold the projector (checked when the model is built).
+    #   "dinov2": control experiment: patch tokens of a frozen DINOv2 (DINOV2_MODEL, a
+    #            timm name) on the clean image, resized to a short side of DINOV2_SIZE
+    #            and interpolated to the PixelDiT patch grid. Masks still come from
+    #            PixelDiT. Needs a single entry in LAYERS (its value is not used).
     cfg.MODEL.CONCEPT.MASK_HEAD.FEATURE_SPACE = "token"
+    cfg.MODEL.CONCEPT.MASK_HEAD.DINOV2_MODEL = "vit_base_patch14_reg4_dinov2.lvd142m"
+    cfg.MODEL.CONCEPT.MASK_HEAD.DINOV2_SIZE = 448
     # Text side of the mask head:
     #   "linear" / "mlp": trainable projection of the class-name vectors (LayerNorm
     #       + Linear / MLP) into an EMBED_DIM space. Fitted on the training names

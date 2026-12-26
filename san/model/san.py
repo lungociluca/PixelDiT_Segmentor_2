@@ -254,6 +254,8 @@ class SAN(nn.Module):
         mask_head_hidden_dim: int = 1024,
         mask_head_image_proj: str = "mlp",
         mask_head_feature_space: str = "token",
+        mask_head_dinov2_model: str = "vit_base_patch14_reg4_dinov2.lvd142m",
+        mask_head_dinov2_size: int = 448,
         mask_head_text_proj: str = "linear",
         mask_head_text_anchor_weight: float = 0.0,
         mask_head_text_anchor_vocab: str = "",
@@ -439,17 +441,19 @@ class SAN(nn.Module):
         if not 0.0 <= mask_head_ensemble_alpha <= 1.0:
             raise ValueError(f"MODEL.CONCEPT.MASK_HEAD.ENSEMBLE_ALPHA must be in [0, 1], got {mask_head_ensemble_alpha}")
         # Tokens the mask head pools: PixelDiT's own ("token"), or mapped to the
-        # DINOv2-aligned space by PixelDiT's frozen REPA projector ("repa"). The side
-        # adapter is not affected.
-        if mask_head_feature_space not in ("token", "repa"):
+        # DINOv2-aligned space by PixelDiT's frozen REPA projector ("repa"), or those of
+        # a real DINOv2 ("dinov2", control experiment). The side adapter is not affected.
+        if mask_head_feature_space not in ("token", "repa", "dinov2"):
             raise ValueError(
-                f"MODEL.CONCEPT.MASK_HEAD.FEATURE_SPACE must be 'token' or 'repa', got {mask_head_feature_space!r}"
+                f"MODEL.CONCEPT.MASK_HEAD.FEATURE_SPACE must be 'token', 'repa' or 'dinov2', got {mask_head_feature_space!r}"
             )
-        if mask_head_feature_space == "repa" and region_tokens:
+        if mask_head_feature_space != "token" and region_tokens:
             raise ValueError(
-                "MODEL.CONCEPT.MASK_HEAD.FEATURE_SPACE 'repa' projects image patch tokens; "
+                f"MODEL.CONCEPT.MASK_HEAD.FEATURE_SPACE {mask_head_feature_space!r} works on image patch tokens; "
                 "disable MODEL.CONCEPT.REGION_TOKENS."
             )
+        if mask_head and mask_head_feature_space == "dinov2" and len(self.mask_head_layers) != 1:
+            raise ValueError("MODEL.CONCEPT.MASK_HEAD.FEATURE_SPACE 'dinov2' needs a single MASK_HEAD.LAYERS entry.")
         self.mask_head_feature_space = mask_head_feature_space if mask_head else "token"
         self.mask_head_loss_weight = mask_head_loss_weight
         if mask_head_loss not in ("ce", "infonce"):
@@ -536,6 +540,15 @@ class SAN(nn.Module):
 
         if self.mask_head_feature_space == "repa":
             self._check_repa_projector()
+        # Kept out of the module tree: its weights never enter this model's checkpoints.
+        self.__dict__["_dinov2"] = None
+        self.mask_head_dinov2_size = int(mask_head_dinov2_size)
+        if self.mask_head_feature_space == "dinov2":
+            import timm
+
+            self.__dict__["_dinov2"] = timm.create_model(
+                mask_head_dinov2_model, pretrained=True, num_classes=0, dynamic_img_size=True
+            ).eval().requires_grad_(False)
 
         # The diffusion model is always conditioned on one dataset-agnostic prompt
         # (MODEL.PIXELDIT.CONDITION): the default prompt, or the empty prompt.
@@ -739,8 +752,9 @@ class SAN(nn.Module):
                 anchor = torch.cat(anchor).float()
                 text_mean, text_std = text_standardization(anchor)
                 self.mask_head = MaskEmbedHead(
-                    self.model._repa_projector[-1].out_features
-                    if self.mask_head_feature_space == "repa" else hidden_size,
+                    {"token": hidden_size, "repa": self.model._repa_projector[-1].out_features}.get(
+                        self.mask_head_feature_space
+                    ) or self._dinov2.num_features,
                     text_dim,
                     num_layers=len(self.mask_head_layers),
                     embed_dim=mask_head_embed_dim,
@@ -859,6 +873,8 @@ class SAN(nn.Module):
             "mask_head_hidden_dim": cfg.MODEL.CONCEPT.MASK_HEAD.HIDDEN_DIM,
             "mask_head_image_proj": cfg.MODEL.CONCEPT.MASK_HEAD.IMAGE_PROJ,
             "mask_head_feature_space": cfg.MODEL.CONCEPT.MASK_HEAD.FEATURE_SPACE,
+            "mask_head_dinov2_model": cfg.MODEL.CONCEPT.MASK_HEAD.DINOV2_MODEL,
+            "mask_head_dinov2_size": cfg.MODEL.CONCEPT.MASK_HEAD.DINOV2_SIZE,
             "mask_head_text_proj": cfg.MODEL.CONCEPT.MASK_HEAD.TEXT_PROJ,
             "mask_head_text_anchor_weight": cfg.MODEL.CONCEPT.MASK_HEAD.TEXT_ANCHOR_WEIGHT,
             "mask_head_text_anchor_vocab": cfg.MODEL.CONCEPT.MASK_HEAD.TEXT_ANCHOR_VOCAB,
@@ -999,10 +1015,28 @@ class SAN(nn.Module):
         with torch.autocast(tokens.device.type, enabled=False):
             return proj(tokens.to(proj[0].weight.dtype)).float()
 
-    def _mask_head_features(self, features):
+    @torch.no_grad()
+    def dinov2_tokens(self, image, hw):
+        """Clean image (B, 3, H, W) in [-1, 1], RGB -> (B, h*w, C) fp32 normalised
+        DINOv2 patch tokens (x_norm_patchtokens), interpolated to the grid hw."""
+        dino = self._dinov2.to(image.device)
+        p, (H, W) = dino.patch_embed.patch_size[0], image.shape[-2:]
+        scale = self.mask_head_dinov2_size / min(H, W)
+        size = [max(1, round(n * scale / p)) * p for n in (H, W)]
+        mean, std = (image.new_tensor(v).view(1, 3, 1, 1) for v in ((0.485, 0.456, 0.406), (0.229, 0.224, 0.225)))
+        with torch.autocast(image.device.type, enabled=False):
+            x = F.interpolate(image.float(), size=size, mode="bilinear", align_corners=False, antialias=True)
+            t = dino.forward_features(((x + 1) / 2 - mean) / std)[:, dino.num_prefix_tokens:]
+            t = t.transpose(1, 2).reshape(t.shape[0], -1, size[0] // p, size[1] // p)
+            return F.interpolate(t, size=hw, mode="bilinear", align_corners=False).flatten(2).transpose(1, 2)
+
+    def _mask_head_features(self, features, image=None, hw=None):
         """{layer: (B, h*w, hidden)} taps of a backbone pass -> the image tokens the
         mask head pools (MASK_HEAD.LAYERS, in MASK_HEAD.FEATURE_SPACE). Returns new
-        tensors: what the side adapter reads from `features` is unchanged."""
+        tensors: what the side adapter reads from `features` is unchanged. image (clean)
+        and hw (patch grid) are only used by FEATURE_SPACE "dinov2"."""
+        if self.mask_head_feature_space == "dinov2":
+            return {self.mask_head_layers[0]: self.dinov2_tokens(image, hw)}
         feats = {k: features[k] for k in self.mask_head_layers if k in features}
         if self.mask_head_feature_space == "repa":
             feats = {k: self.repa_tokens(v) for k, v in feats.items()}
@@ -1012,9 +1046,9 @@ class SAN(nn.Module):
         w = self.mask_head_window
         return not train and w > 0 and max(image_tensor.shape[-2:]) > w
 
-    def _window_features(self, x):
+    def _window_features(self, x, image=None):
         """MASK_HEAD.WINDOW: {layer: (B, h*w, C)} mask-head tokens of the (noised)
-        image x, one PixelDiT pass per window. Every token is normalised as the mask
+        image x (image: the clean one), one feature pass per window. Every token is normalised as the mask
         head does (IMAGE_PROJ) before the overlapping windows are averaged."""
         p, (H, W) = self.size_divisibility, x.shape[-2:]
         size, stride = self.mask_head_window, self.mask_head_window_stride
@@ -1027,13 +1061,17 @@ class SAN(nn.Module):
         total, count = {}, torch.zeros(h, w, 1, device=x.device)
         for top in starts(H):
             for left in starts(W):
-                crop = x[..., top:top + size, left:left + size]
-                seg = self._mask_head_taps()
-                self._run_backbone(crop, seg, timestep=self.concept_timestep if self.concept_timestep > 0 else None)
+                box = (..., slice(top, top + size), slice(left, left + size))
+                if self.mask_head_feature_space == "dinov2":
+                    crop = image[box]
+                    seg = {"features": {}, "hw": (crop.shape[-2] // p, crop.shape[-1] // p)}
+                else:
+                    crop, seg = None, self._mask_head_taps()
+                    self._run_backbone(x[box], seg, timestep=self.concept_timestep if self.concept_timestep > 0 else None)
                 ch, cw = seg["hw"]
                 rows, cols = slice(top // p, top // p + ch), slice(left // p, left // p + cw)
                 count[rows, cols] += 1
-                feats = self.mask_head.patch_tokens(self._mask_head_features(seg["features"]))
+                feats = self.mask_head.patch_tokens(self._mask_head_features(seg["features"], crop, (ch, cw)))
                 for k, v in feats.items():
                     if k not in total:
                         total[k] = v.new_zeros(v.shape[0], h, w, v.shape[-1])
@@ -1086,8 +1124,8 @@ class SAN(nn.Module):
             "scores": scores,
             "hw": segment_data["hw"],
             # {layer: (B, h*w, hidden)} image tokens for the mask head ({} without it).
-            "features": self._window_features(x) if self._use_windows(x, train)
-            else self._mask_head_features(segment_data.get("features", {})),
+            "features": self._window_features(x, image_tensor) if self._use_windows(x, train)
+            else self._mask_head_features(segment_data.get("features", {}), image_tensor, segment_data["hw"]),
             "keep": keep,
             # REGION_TOKENS: {block: (s, y)} cached block inputs and the block context.
             "block_inputs": segment_data.get("block_inputs"),
@@ -1412,8 +1450,8 @@ class SAN(nn.Module):
         concept_out = {
             "scores": None,
             "hw": (h, w),
-            "features": self._window_features(x) if self._use_windows(x, self.training)
-            else self._mask_head_features(feats),
+            "features": self._window_features(x, image_tensor) if self._use_windows(x, self.training)
+            else self._mask_head_features(feats, image_tensor, (h, w)),
             "keep": keep,
             "block_inputs": segment_data.get("block_inputs"),
             "block_ctx": segment_data.get("block_ctx"),
