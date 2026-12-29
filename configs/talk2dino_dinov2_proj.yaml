@@ -1,0 +1,29 @@
+# Talk2DINO's released psi on PixelDiT features, through a projector refitted to
+# DINOv2 ViT-B/14 *with registers* (the backbone psi was trained on). No caption training.
+#
+# PixelDiT's own REPA projector (FEATURE_SPACE "repa") targets the ViT-B/14 without
+# registers, and REPA was switched off after the first training stage. The refit keeps
+# PixelDiT frozen and needs images only (no labels, no captions). The stage-1 masks,
+# CONCEPT.TIMESTEP and the text caches are reused.
+#
+#   git clone https://github.com/lorebianchi98/Talk2DINO ../Talk2DINO
+# 1. fit the projector (--resume continues an interrupted run):
+#   python tools/fit_dino_projector.py --config-file configs/talk2dino_dinov2_proj.yaml \
+#       --image-root datasets/coco/train2017 --stage1-weights output_talk2dino_stage1/model_final.pth \
+#       --psi ../Talk2DINO/weights/vitb_mlp_infonce.pth --output output_dinov2_proj
+# 2. evaluate; compare each line with the same one of configs/talk2dino_dinov2_control.yaml,
+#    which is what a perfect projector would give:
+#   python train_net.py --eval-only --config-file configs/talk2dino_dinov2_proj.yaml \
+#       MODEL.WEIGHTS output_dinov2_proj/model_final.pth OUTPUT_DIR output_dinov2_proj/dense \
+#       MODEL.CONCEPT.MASK_HEAD.DENSE_BASELINE True      # per patch, no masks
+#   the same without DENSE_BASELINE: the stage-1 masks;  with MODEL.CONCEPT.GT_MASKS True: perfect masks
+#
+# Another block: add MODEL.CONCEPT.MASK_HEAD.LAYERS "[8]" to both commands (stage 1 is
+# not affected). Another TIMESTEP needs a new stage 1, which shares the PixelDiT pass.
+_BASE_: talk2dino_stage2_captions_repa.yaml
+MODEL:
+  CONCEPT:
+    MASK_HEAD:
+      FEATURE_SPACE: "dinov2_proj"
+      WINDOW: 1024
+      WINDOW_STRIDE: 512

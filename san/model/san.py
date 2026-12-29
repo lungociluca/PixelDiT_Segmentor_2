@@ -30,6 +30,7 @@ from .concept_classifier import (
 )
 from .text_cache import anchor_vocab_key, class_cache_settings, load_class_cache, load_prompt_cache
 from .criterion import SetCriterion
+from .dino_projector import DinoProjector
 from .matcher import HungarianMatcher
 from .side_adapter import build_side_adapter_network
 from ..utils.amp import resolve_amp_dtype, resolve_backbone_dtype
@@ -442,18 +443,22 @@ class SAN(nn.Module):
             raise ValueError(f"MODEL.CONCEPT.MASK_HEAD.ENSEMBLE_ALPHA must be in [0, 1], got {mask_head_ensemble_alpha}")
         # Tokens the mask head pools: PixelDiT's own ("token"), or mapped to the
         # DINOv2-aligned space by PixelDiT's frozen REPA projector ("repa"), or those of
-        # a real DINOv2 ("dinov2", control experiment). The side adapter is not affected.
-        if mask_head_feature_space not in ("token", "repa", "dinov2"):
+        # a real DINOv2 ("dinov2", control experiment), or mapped to the space of DINOv2
+        # with registers by a refitted projector ("dinov2_proj"). The side adapter is not affected.
+        if mask_head_feature_space not in ("token", "repa", "dinov2", "dinov2_proj"):
             raise ValueError(
-                f"MODEL.CONCEPT.MASK_HEAD.FEATURE_SPACE must be 'token', 'repa' or 'dinov2', got {mask_head_feature_space!r}"
+                "MODEL.CONCEPT.MASK_HEAD.FEATURE_SPACE must be 'token', 'repa', 'dinov2' or 'dinov2_proj', "
+                f"got {mask_head_feature_space!r}"
             )
         if mask_head_feature_space != "token" and region_tokens:
             raise ValueError(
                 f"MODEL.CONCEPT.MASK_HEAD.FEATURE_SPACE {mask_head_feature_space!r} works on image patch tokens; "
                 "disable MODEL.CONCEPT.REGION_TOKENS."
             )
-        if mask_head and mask_head_feature_space == "dinov2" and len(self.mask_head_layers) != 1:
-            raise ValueError("MODEL.CONCEPT.MASK_HEAD.FEATURE_SPACE 'dinov2' needs a single MASK_HEAD.LAYERS entry.")
+        if mask_head and mask_head_feature_space in ("dinov2", "dinov2_proj") and len(self.mask_head_layers) != 1:
+            raise ValueError(
+                f"MODEL.CONCEPT.MASK_HEAD.FEATURE_SPACE {mask_head_feature_space!r} needs a single MASK_HEAD.LAYERS entry."
+            )
         self.mask_head_feature_space = mask_head_feature_space if mask_head else "token"
         self.mask_head_loss_weight = mask_head_loss_weight
         if mask_head_loss not in ("ce", "infonce"):
@@ -724,6 +729,11 @@ class SAN(nn.Module):
             {k: ShapeSpec(channels=hidden_size) for k in self.feature_layers},
         )
 
+        # Frozen here; fitted by tools/fit_dino_projector.py and loaded with MODEL.WEIGHTS.
+        self.dino_projector = None
+        if self.mask_head_feature_space == "dinov2_proj":
+            self.dino_projector = DinoProjector(hidden_size).requires_grad_(False)
+
         if self.cls_trainable:
             # Trainable concept path. With TRAIN_MODE "gt_masks", training optimises
             # only the concept classifier (see concept_train_forward) and the side
@@ -751,10 +761,14 @@ class SAN(nn.Module):
                     anchor.append(extra_anchor_embs.to(local_config.device))
                 anchor = torch.cat(anchor).float()
                 text_mean, text_std = text_standardization(anchor)
-                self.mask_head = MaskEmbedHead(
-                    {"token": hidden_size, "repa": self.model._repa_projector[-1].out_features}.get(
+                if self.dino_projector is not None:
+                    feat_dim = self.dino_projector.out_dim
+                else:
+                    feat_dim = {"token": hidden_size, "repa": self.model._repa_projector[-1].out_features}.get(
                         self.mask_head_feature_space
-                    ) or self._dinov2.num_features,
+                    ) or self._dinov2.num_features
+                self.mask_head = MaskEmbedHead(
+                    feat_dim,
                     text_dim,
                     num_layers=len(self.mask_head_layers),
                     embed_dim=mask_head_embed_dim,
@@ -1040,6 +1054,9 @@ class SAN(nn.Module):
         feats = {k: features[k] for k in self.mask_head_layers if k in features}
         if self.mask_head_feature_space == "repa":
             feats = {k: self.repa_tokens(v) for k, v in feats.items()}
+        elif self.mask_head_feature_space == "dinov2_proj":
+            self.dino_projector.check_fitted(self.mask_head_layers[0], self.concept_timestep)
+            feats = {k: self.dino_projector(v) for k, v in feats.items()}
         return feats
 
     def _use_windows(self, image_tensor, train):

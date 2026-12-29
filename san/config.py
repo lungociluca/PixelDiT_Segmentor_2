@@ -211,6 +211,10 @@ def add_san_config(cfg):
     #            timm name) on the clean image, resized to a short side of DINOV2_SIZE
     #            and interpolated to the PixelDiT patch grid. Masks still come from
     #            PixelDiT. Needs a single entry in LAYERS (its value is not used).
+    #   "dinov2_proj": the PixelDiT tokens after the single block in LAYERS (any block)
+    #            through a projector refitted to DINOV2_MODEL's patch tokens (768-d) by
+    #            tools/fit_dino_projector.py. Made for Talk2DINO's released psi. The
+    #            projector is part of MODEL.WEIGHTS; DINOv2 is not run at inference.
     cfg.MODEL.CONCEPT.MASK_HEAD.FEATURE_SPACE = "token"
     cfg.MODEL.CONCEPT.MASK_HEAD.DINOV2_MODEL = "vit_base_patch14_reg4_dinov2.lvd142m"
     cfg.MODEL.CONCEPT.MASK_HEAD.DINOV2_SIZE = 448
